@@ -233,7 +233,7 @@ Pydantic - API data models and request validation<br>
 Thx to JamePeng for the Backend<br>
 https://github.com/JamePeng/llama-cpp-python<br>
 
-PDF Parser<br>
+PDF Parser (build in)<br>
 https://github.com/kalle07/pdf2txt-parser<br>
 
 ---
