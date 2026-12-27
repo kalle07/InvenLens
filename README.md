@@ -10,7 +10,7 @@ If you need to search for a specific word or phrase, have a look at my repositor
 **EXE install ONLY FOR WINDOWS 10+ and NVIDIA RTX GPU (>6GB), CUDA12.8** <br>
 -> download (~200-700MB exe) + ~3GB Models<br>
 https://github.com/kalle07/InvenLens/releases/download/alpha-101/InvenLens-Setup-1.0.1.exe<br>
-**EXE install ONLY FOR WINDOWS 10+ Nvidia and AMD GPU, VulKan**<br>
+**EXE install ONLY FOR WINDOWS 10+ Nvidia and AMD GPU and Intel-ARC, VulKan**<br>
 https://github.com/kalle07/InvenLens/releases/download/alpha-101/InvenLens-Setup-1.0.1-vulkan.exe<br>
 <br>
 A few tips to get you started: The memory storage is set up so that you can retrieve your document from a chat around two to three times, should you need the chat history – I’d recommend deleting the chat or creating a new one each time you make a new request. OC you can raise up models memory (context size) but need more Vram. It is not currently possible to summarise a document that cannot be pinned. Put simply, it’s as if you were asking: "Find the 10 most important chunks in my document that cover my question." (one chunk ~2000 character).<br>
