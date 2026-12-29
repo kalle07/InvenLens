@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -19,22 +20,27 @@ from ..config import (
     CPU_MOE, ENABLE_SPECULATIVE_MTP, KV_UNIFIED, LAZY_MODE,
     MOE_CACHE_CPU_SHARE, MOE_CACHE_SIZE,
     MTP_DRAFT_N_MAX, MTP_DRAFT_P_MIN, N_CPU_MOE, N_GPU_LAYERS,
-    LLAMA_LOAD_LOG_DIR, N_THREADS, OFFLOAD_KQV, SAVE_LLAMA_LOAD_LOG,
+    LLAMA_LOAD_LOG_DIR, N_THREADS, N_THREADS_BATCH, OFFLOAD_KQV, SAVE_LLAMA_LOAD_LOG,
     TYPE_K, TYPE_V, VERBOSITY, KV_CACHE_TYPE_IDS, kv_cache_type_id,
 )
 from ..diagnostics.logs import extract_backend_events, format_model_parameter_check
+from ..diagnostics.gpu import _memory_buffer_totals
 from ..model_load_profiles import build_chat_model_load_options
+from ..storage.paths import APP_DATA_DIR
 from ..diagnostics.recommendations import estimate_optimal_parameters
+
+
+RUNTIME_LOG_PATH = APP_DATA_DIR / "logs" / "invenlens-runtime.log"
+_NATIVE_LOAD_CAPTURE_LOCK = threading.RLock()
 
 
 class _LlamaLogCapture(logging.Handler):
     """Capture Python-bridged llama.cpp log records for one model load.
 
-    llama-cpp-python can forward native callbacks through its ``llama_cpp``
-    logger. Those records may use a StreamHandler whose stream was bound before
-    the file-descriptor redirection below, so redirecting fd 1/2 alone is not
-    sufficient. A temporary handler captures those records without changing
-    the logger's level, existing handlers, or propagation settings.
+    llama-cpp-python forwards its native logging callback through its logger.
+    Those records may use a StreamHandler whose stream was bound before the
+    per-load file-descriptor redirection. This handler captures callback
+    records without changing logger levels, existing handlers, or propagation.
     """
 
     def __init__(self) -> None:
@@ -75,6 +81,109 @@ def _attach_llama_log_capture(
     return capture, targets
 
 
+def _open_runtime_log_capture(
+    log_path: str | os.PathLike[str] | None = None,
+) -> tuple[Any, int] | None:
+    """Open the persistent windowed log and remember its current end offset.
+
+    Holding a separate read handle lets the loader collect only messages
+    appended during this Llama() constructor call, even when native output is
+    routed through a StreamHandler that was bound before per-load redirection.
+    """
+    if log_path is None:
+        log_path = RUNTIME_LOG_PATH
+    stream = None
+    try:
+        stream = Path(log_path).open("rb")
+        stream.seek(0, os.SEEK_END)
+        return stream, stream.tell()
+    except OSError:
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+        return None
+
+
+def _read_runtime_log_capture(capture: tuple[Any, int] | None) -> str:
+    """Read only the bytes appended to a previously opened runtime log."""
+    if capture is None:
+        return ""
+    stream, start_offset = capture
+    try:
+        stream.seek(0, os.SEEK_END)
+        end_offset = stream.tell()
+        if end_offset < start_offset:
+            # The file was truncated during model initialization. Do not
+            # accidentally treat the new file's earlier content as this load.
+            return ""
+        stream.seek(start_offset)
+        return stream.read(end_offset - start_offset).decode(
+            "utf-8", errors="replace"
+        )
+    except OSError:
+        return ""
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def _flush_stream(stream: Any) -> None:
+    """Flush a possibly detached runtime stream without interrupting loading."""
+    if stream is None:
+        return
+    try:
+        stream.flush()
+    except (AttributeError, OSError, ValueError):
+        pass
+
+
+def _validate_runtime_capture(lines: list[str]) -> dict[str, Any]:
+    """Validate device or host allocation evidence for one model load."""
+    log_text = "\n".join(lines)
+    device_model_mib, host_model_mib = _memory_buffer_totals(log_text, r"model")
+    device_kv_mib, host_kv_mib = _memory_buffer_totals(log_text, r"KV")
+    has_device_model_buffer = device_model_mib > 0.0
+    has_host_model_buffer = host_model_mib > 0.0
+    cpu_only_placement = bool(
+        has_host_model_buffer
+        and not has_device_model_buffer
+        and (
+            re.search(r"offloaded\s+0/\d+\s+layers\s+to\s+GPU", log_text, re.IGNORECASE)
+            or not re.search(r"using device\s+[A-Za-z][A-Za-z0-9_-]*\s*\(", log_text, re.IGNORECASE)
+        )
+    )
+    has_kv_allocation = bool(
+        device_kv_mib > 0.0
+        or host_kv_mib > 0.0
+        or re.search(r"llama_kv_cache:\s*size\s*=", log_text, re.IGNORECASE)
+    )
+    has_context = bool(
+        re.search(r"llama_context:\s+n_ctx_seq\s*=\s*\d+", log_text, re.IGNORECASE)
+    )
+    has_model_buffer = has_device_model_buffer or has_host_model_buffer
+    missing = []
+    if not has_model_buffer:
+        missing.append("model buffer allocation")
+    if not has_kv_allocation:
+        missing.append("KV cache allocation")
+    if not has_context:
+        missing.append("sequence context")
+    return {
+        "gpu_model_buffer_found": has_device_model_buffer,
+        "host_model_buffer_found": has_host_model_buffer,
+        "model_buffer_allocation_found": has_model_buffer,
+        "cpu_only_placement_detected": cpu_only_placement,
+        "kv_cache_allocation_found": has_kv_allocation,
+        "sequence_context_found": has_context,
+        "missing_measurements": missing,
+        "complete_for_fixed_context_vram_analysis": not missing,
+    }
+
+
 def _merge_captured_log_lines(
     file_descriptor_lines: list[str],
     python_logger_lines: list[str],
@@ -93,6 +202,40 @@ def _merge_captured_log_lines(
             remaining[line] -= 1
         else:
             merged.append(line)
+    return merged
+
+
+def _merge_capture_sources(
+    file_descriptor_lines: list[str],
+    python_logger_lines: list[str],
+    runtime_log_lines: list[str],
+) -> list[str]:
+    """Merge per-load sources, preserving order from the richest complete log."""
+    sources = [
+        lines for lines in (
+            runtime_log_lines,
+            file_descriptor_lines,
+            python_logger_lines,
+        ) if lines
+    ]
+    if not sources:
+        return []
+
+    def source_score(lines: list[str]) -> tuple[bool, int]:
+        validation = _validate_runtime_capture(lines)
+        return (
+            bool(validation["complete_for_fixed_context_vram_analysis"]),
+            len(lines),
+        )
+
+    # The windowed runtime log is first in the source list, so it wins ties.
+    # A complete source is preferred over a longer but partial stream. Other
+    # sources only supplement messages missing from that ordered primary copy.
+    primary = max(sources, key=source_score)
+    merged = list(primary)
+    for source in sources:
+        if source is not primary:
+            merged = _merge_captured_log_lines(merged, source)
     return merged
 
 
@@ -144,7 +287,7 @@ def build_model_kwargs(
     moe_cache_cpu_share = float(
         option("moe_cache_cpu_share", MOE_CACHE_CPU_SHARE)
     )
-    return {
+    model_kwargs: dict[str, object] = {
         "model_path": selected_path,
         "n_gpu_layers": int(option("n_gpu_layers", N_GPU_LAYERS)),
         "n_ctx": selected_context,
@@ -172,6 +315,21 @@ def build_model_kwargs(
         "verbosity": VERBOSITY,
         # Do not set chat_format: use the GGUF-embedded chat template.
     }
+
+    # The launcher sets this before importing/initializing llama.cpp. Only
+    # CPU-only placement receives an explicit batch-thread count; accelerator
+    # loads retain llama.cpp's backend-specific default.
+    selected_backend = os.environ.get(
+        "INVENLENS_COMPUTE_DEVICE_BACKEND", ""
+    ).strip().casefold()
+    if selected_backend == "cpu":
+        model_kwargs["n_threads_batch"] = N_THREADS_BATCH
+        # CPU-only means every compute path stays on the host. Do not rely on
+        # llama.cpp defaults or user GPU-offload preferences in this mode.
+        model_kwargs["offload_kqv"] = False
+        model_kwargs["op_offload"] = False
+
+    return model_kwargs
 
 
 def _save_native_load_log(
@@ -240,70 +398,97 @@ def load_model_with_diagnostics(
 
     print("\nLoading model...")
 
-    with tempfile.TemporaryFile(mode="w+b") as log_file:
-        if sys.stdout is not None:
-            sys.stdout.flush()
-        if sys.stderr is not None:
-            sys.stderr.flush()
+    with _NATIVE_LOAD_CAPTURE_LOCK:
+        with tempfile.TemporaryFile(mode="w+b") as log_file:
+            original_python_stdout = sys.stdout
+            original_python_stderr = sys.stderr
+            _flush_stream(original_python_stdout)
+            _flush_stream(original_python_stderr)
+            runtime_log_capture = _open_runtime_log_capture()
 
-        saved_stdout = os.dup(1)
-        saved_stderr = os.dup(2)
-        original_python_stdout = sys.stdout
-        original_python_stderr = sys.stderr
-        python_capture_stream = os.fdopen(
-            os.dup(log_file.fileno()),
-            "w",
-            encoding="utf-8",
-            errors="replace",
-            buffering=1,
-        )
-        llama_log_capture, captured_loggers = _attach_llama_log_capture()
+            python_capture_stream = os.fdopen(
+                os.dup(log_file.fileno()),
+                "w",
+                encoding="utf-8",
+                errors="replace",
+                buffering=1,
+            )
+            llama_log_capture, captured_loggers = _attach_llama_log_capture()
 
-        model = None
-        load_error = None
-
-        try:
-            # Native C writes use the process file descriptors. Python-level
-            # writes use sys.stdout/sys.stderr objects, which may have been
-            # bound to the persistent runtime log before fd redirection. Route
-            # both paths into this per-load file so they cannot leak into, or
-            # be confused with, earlier embedder/reranker/chat load sessions.
-            os.dup2(log_file.fileno(), 1)
-            os.dup2(log_file.fileno(), 2)
-            sys.stdout = python_capture_stream
-            sys.stderr = python_capture_stream
+            model = None
+            load_error = None
+            saved_descriptors: dict[int, int] = {}
 
             try:
-                model = Llama(**model_kwargs)
-            except Exception as exc:
-                load_error = exc
+                # Capture native C writes through descriptors when available.
+                # A windowed PyInstaller process can have absent or detached
+                # standard descriptors, so descriptor redirection is best-effort.
+                for descriptor in (1, 2):
+                    saved_descriptor = None
+                    try:
+                        saved_descriptor = os.dup(descriptor)
+                        os.dup2(log_file.fileno(), descriptor)
+                        saved_descriptors[descriptor] = saved_descriptor
+                    except OSError:
+                        if saved_descriptor is not None:
+                            try:
+                                os.close(saved_descriptor)
+                            except OSError:
+                                pass
 
-        finally:
-            try:
-                python_capture_stream.flush()
+                # The Python stream and logger captures remain active even when
+                # native descriptor redirection is unavailable in a frozen build.
+                sys.stdout = python_capture_stream
+                sys.stderr = python_capture_stream
+
+                try:
+                    model = Llama(**model_kwargs)
+                except Exception as exc:
+                    load_error = exc
+
             finally:
+                _flush_stream(python_capture_stream)
+                _flush_stream(original_python_stdout)
+                _flush_stream(original_python_stderr)
                 sys.stdout = original_python_stdout
                 sys.stderr = original_python_stderr
-                os.dup2(saved_stdout, 1)
-                os.dup2(saved_stderr, 2)
-                os.close(saved_stdout)
-                os.close(saved_stderr)
+                for descriptor, saved_descriptor in saved_descriptors.items():
+                    try:
+                        os.dup2(saved_descriptor, descriptor)
+                    except OSError:
+                        pass
+                    finally:
+                        try:
+                            os.close(saved_descriptor)
+                        except OSError:
+                            pass
                 python_capture_stream.close()
                 for logger in captured_loggers:
                     logger.removeHandler(llama_log_capture)
                 llama_log_capture.close()
 
-        log_file.seek(0)
-        log_text = log_file.read().decode("utf-8", errors="replace")
+            log_file.seek(0)
+            log_text = log_file.read().decode("utf-8", errors="replace")
 
-    # Native output can arrive through C file descriptors or through the
-    # Python logging callback used by llama-cpp-python. Merge both captures
-    # for this constructor invocation only; never parse the accumulated app
-    # runtime log, which may contain older chat/embedder/reranker sessions.
+            # Read the persistent application log only after flushing its original
+            # streams. The held reader exposes exactly the current load's appended
+            # bytes, not previous chat/embedder/reranker initialization records.
+            _flush_stream(original_python_stdout)
+            _flush_stream(original_python_stderr)
+            runtime_log_text = _read_runtime_log_capture(runtime_log_capture)
+
+    # Merge descriptor, llama-cpp-python callback, and current runtime-log
+    # delta captures. The global capture lock keeps process-wide native output
+    # and descriptor redirection isolated when different model roles load.
     fd_lines = extract_backend_events(log_text)
     logger_text = "\n".join(llama_log_capture.lines)
     logger_lines = extract_backend_events(logger_text)
-    captured_lines = _merge_captured_log_lines(fd_lines, logger_lines)
+    runtime_lines = extract_backend_events(runtime_log_text)
+    captured_lines = _merge_capture_sources(
+        fd_lines,
+        logger_lines,
+        runtime_lines,
+    )
 
     # Extract every captured message. VERBOSITY controls what llama.cpp emits;
     # the complete per-load output is saved to a TXT file, never printed raw.
@@ -369,6 +554,7 @@ def load_model_with_diagnostics(
         "moe_cache_cpu_share",
         model_kwargs.get("moe_cache_cpu_share", MOE_CACHE_CPU_SHARE),
     )
+    capture_validation = _validate_runtime_capture(clean_lines)
     load_report = estimate_optimal_parameters(
         clean_lines,
         model_path=model_kwargs.get("model_path"),
@@ -377,6 +563,13 @@ def load_model_with_diagnostics(
     )
     if isinstance(load_report, dict):
         load_report["native_log_path"] = str(log_path) if log_path is not None else None
+        load_report["native_capture_validation"] = capture_validation
+        load_report["native_capture_line_counts"] = {
+            "file_descriptors": len(fd_lines),
+            "python_logger": len(logger_lines),
+            "runtime_log_delta": len(runtime_lines),
+            "merged": len(clean_lines),
+        }
         load_report["load_succeeded"] = load_error is None and model is not None
         load_report["load_error"] = (
             f"{type(load_error).__name__}: {load_error}" if load_error is not None else None

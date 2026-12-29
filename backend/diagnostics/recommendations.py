@@ -27,9 +27,10 @@ from .dense import (
 from .gpu import (
     _device_info,
     _last_int,
-    _max_per_cuda_device,
+    _max_per_device,
+    _sum_per_host,
+    _is_host_memory_label,
     _model_parameter_label,
-    _sum_mib,
 )
 from .logs import _parse_kv_cache_allocations
 from .moe import _conservative_moe_recommendation, _recommend_moe_model
@@ -369,22 +370,24 @@ def estimate_optimal_parameters(
     )
 
     moe_matches = re.findall(
-        r"CUDA(\d+) MoE cache size\s*=\s*([\d.]+)\s*MiB\s+for\s+"
+        r"([A-Za-z][A-Za-z0-9_-]*) MoE cache size\s*=\s*([\d.]+)\s*MiB\s+for\s+"
         r"([\d.]+)\s*MiB of host experts",
         log_text,
         re.IGNORECASE,
     )
     moe_cache_by_device: dict[str, float] = {}
-    host_experts_by_device: dict[str, float] = {}
-    for device, cache_value, host_value in moe_matches:
-        moe_cache_by_device[device] = max(
-            moe_cache_by_device.get(device, 0.0), float(cache_value)
-        )
-        host_experts_by_device[device] = max(
-            host_experts_by_device.get(device, 0.0), float(host_value)
+    moe_cache_by_host: dict[str, float] = {}
+    host_experts_by_label: dict[str, float] = {}
+    for label, cache_value, host_value in moe_matches:
+        key = label.casefold()
+        cache_target = moe_cache_by_host if _is_host_memory_label(label) else moe_cache_by_device
+        cache_target[key] = max(cache_target.get(key, 0.0), float(cache_value))
+        host_experts_by_label[key] = max(
+            host_experts_by_label.get(key, 0.0), float(host_value)
         )
     measured_moe_cache_mib = sum(moe_cache_by_device.values())
-    host_experts_mib = sum(host_experts_by_device.values())
+    host_moe_cache_mib = sum(moe_cache_by_host.values())
+    host_experts_mib = sum(host_experts_by_label.values())
     host_experts_reported = bool(moe_matches)
 
     # A metadata field that exists with value 0 is not MoE evidence. Some
@@ -426,7 +429,17 @@ def estimate_optimal_parameters(
     # or as a substitute for missing GGUF metadata.
 
     free_vram, total_vram, device_name = _device_info(log_text)
-    assumed_vram_gib = settings.get("gpu_vram_gib")
+    runtime_device_reported = bool(device_name)
+    # The legacy setup field is also used to carry a system-RAM budget for
+    # CPU-only and integrated-GPU/CPU-offload modes. Never reinterpret that
+    # host-memory value as VRAM in measured runtime diagnostics.
+    uses_host_memory_budget = (
+        os.environ.get("INVENLENS_COMPUTE_DEVICE_BACKEND", "").strip().casefold() == "cpu"
+        or os.environ.get(
+            "INVENLENS_COMPUTE_DEVICE_USE_SYSTEM_RAM_BUDGET", "0"
+        ).strip().casefold() in {"1", "true", "yes", "on"}
+    )
+    assumed_vram_gib = None if uses_host_memory_budget else settings.get("gpu_vram_gib")
     total_vram_is_assumed = False
     if total_vram is None and assumed_vram_gib is not None:
         try:
@@ -438,44 +451,56 @@ def estimate_optimal_parameters(
             device_name = device_name or "manual VRAM baseline"
             total_vram_is_assumed = True
 
-    gpu_model_mib = _max_per_cuda_device(
-        log_text,
-        r"CUDA(\d+) model buffer size\s*=\s*([\d.]+)\s*MiB",
-    )
-    cpu_mapped_mib = _sum_mib(
-        log_text,
-        r"CPU_Mapped model buffer size\s*=\s*([\d.]+)\s*MiB",
-    )
-    kv_measured_mib = _max_per_cuda_device(
-        log_text,
-        r"CUDA(\d+) KV buffer size\s*=\s*([\d.]+)\s*MiB",
-    )
+    # llama.cpp prefixes allocation lines with the backend/device label
+    # (CUDA0, Vulkan0, ROCm0, etc.). Parse the allocation category instead of
+    # hard-coding a backend name. CPU/CPU_Mapped/*_Host labels are kept separate.
+    gpu_model_mib = _max_per_device(log_text, r"model")
+    cpu_mapped_mib = _sum_per_host(log_text, r"model")
+    kv_device_mib = _max_per_device(log_text, r"KV")
+    kv_host_mib = _sum_per_host(log_text, r"KV")
+    kv_measured_mib = kv_device_mib + kv_host_mib
     kv_cache_allocations = _parse_kv_cache_allocations(log_text)
     # Each llama_kv_cache summary is a distinct allocation (for example the
-    # main model plus an MTP/draft cache). Sum all summaries even when a CUDA
-    # aggregate line is also present: that line may describe only the primary
-    # cache and otherwise undercounts the total allocation.
+    # main model plus an MTP/draft cache). Sum all summaries even when a
+    # backend-specific aggregate line is also present: it may describe only
+    # the primary cache and otherwise undercounts the total allocation.
     if kv_cache_allocations:
         kv_measured_mib = sum(
             item["total_mib"] for item in kv_cache_allocations
         )
-    rotation_mib = _max_per_cuda_device(
-        log_text,
-        r"CUDA(\d+) rotation buffer size\s*=\s*([\d.]+)\s*MiB",
-    )
-    recurrent_mib = _max_per_cuda_device(
-        log_text,
-        r"CUDA(\d+) (?:RS|recurrent(?: state)?) buffer size\s*=\s*([\d.]+)\s*MiB",
-    )
-    compute_mib = _max_per_cuda_device(
-        log_text,
-        r"CUDA(\d+) compute buffer size\s*=\s*([\d.]+)\s*MiB",
-    )
-    output_mib = _max_per_cuda_device(
-        log_text,
-        r"CUDA(\d+) output buffer size\s*=\s*([\d.]+)\s*MiB",
-    )
+        # The generic llama_kv_cache summaries are authoritative totals, but
+        # they do not identify the memory space. Keep explicit host-labelled
+        # records separate; do not infer host memory from a difference against
+        # the per-device maximum because hybrid models can report several
+        # device KV allocations with the same backend label.
+    rotation_mib = _max_per_device(log_text, r"rotation")
+    recurrent_mib = _max_per_device(log_text, r"(?:RS|recurrent(?: state)?)")
+    compute_mib = _max_per_device(log_text, r"compute")
+    output_mib = _max_per_device(log_text, r"output")
+    host_rotation_mib = _sum_per_host(log_text, r"rotation")
+    host_recurrent_mib = _sum_per_host(log_text, r"(?:RS|recurrent(?: state)?)")
+    host_compute_mib = _sum_per_host(log_text, r"compute")
+    host_output_mib = _sum_per_host(log_text, r"output")
     other_gpu_mib = rotation_mib + recurrent_mib + compute_mib + output_mib
+    other_host_mib = (
+        host_rotation_mib + host_recurrent_mib + host_compute_mib + host_output_mib
+    )
+    cpu_only_load = bool(
+        gpu_model_mib <= 0.0
+        and cpu_mapped_mib > 0.0
+        and kv_device_mib <= 0.0
+        and measured_moe_cache_mib <= 0.0
+        and other_gpu_mib <= 0.0
+        and (
+            loaded_physical_layers == 0
+            or current_n_gpu_layers == 0
+            or not runtime_device_reported
+        )
+    )
+    if cpu_only_load and kv_host_mib <= 0.0:
+        # When llama.cpp provides only the unlabelled cache summary for a
+        # verified zero-device-layer load, the cache belongs to host memory.
+        kv_host_mib = kv_measured_mib
 
     measured_context = _last_int(log_text, r"llama_context:\s+n_ctx_seq\s*=\s*(\d+)")
     if measured_context is None:
@@ -548,7 +573,7 @@ def estimate_optimal_parameters(
 
     total_gpu_requirement_mib = (
         gpu_model_mib + measured_moe_cache_mib + target_kv_mib + other_gpu_mib
-        if target_kv_mib is not None else None
+        if target_kv_mib is not None and not cpu_only_load else None
     )
     physical_headroom_mib = (
         total_vram - total_gpu_requirement_mib - VRAM_SAFETY_MARGIN_MIB
@@ -638,11 +663,16 @@ def estimate_optimal_parameters(
             "vram_is_assumed": total_vram_is_assumed,
         },
         "allocation": {
+            "placement_mode": "cpu_only" if cpu_only_load else "device_accelerated",
             "gpu_model_mib": round(gpu_model_mib, 2),
             # A missing MoE-cache log line is not evidence of zero host
             # experts. Keep that distinction explicit in the GUI report.
             "host_experts_mib": round(host_experts_mib, 2) if host_experts_reported else None,
             "cpu_mapped_model_mib": round(cpu_mapped_mib, 2),
+            "host_model_buffers_mib": round(cpu_mapped_mib, 2),
+            "host_kv_cache_mib": round(kv_host_mib, 2),
+            "other_host_buffers_mib": round(other_host_mib, 2),
+            "host_moe_cache_mib": round(host_moe_cache_mib, 2),
             "model_weight_buffers_total_mib": round(gpu_model_mib + cpu_mapped_mib, 2),
             "moe_cache_mib": round(measured_moe_cache_mib, 2),
             "kv_cache_mib": round(kv_measured_mib, 2),
@@ -730,7 +760,7 @@ def estimate_optimal_parameters(
     else:
         print("Total VRAM: unavailable")
     print(f"Free VRAM before loading: {free_vram:,.2f} MiB" if free_vram is not None else "Free VRAM before loading: unavailable")
-    print(f"GPU model buffer (already GPU-resident weights): {gpu_model_mib:,.2f} MiB")
+    print(f"Device model buffer (already device-resident weights): {gpu_model_mib:,.2f} MiB")
     if has_moe is True:
         if host_experts_reported:
             print(f"Host expert weights (explicit MoE-cache log; system RAM): {host_experts_mib:,.2f} MiB")
@@ -739,7 +769,7 @@ def estimate_optimal_parameters(
         print(f"Measured GPU MoE cache (counted once): {measured_moe_cache_mib:,.2f} MiB")
     else:
         print("MoE expert allocation: not applicable to this dense/hybrid model")
-    print(f"CPU-mapped model buffers (system RAM): {cpu_mapped_mib:,.2f} MiB")
+    print(f"Host model buffers (system RAM): {cpu_mapped_mib:,.2f} MiB")
     if gpu_model_mib > 0 and cpu_mapped_mib > 0:
         print(
             "Combined GPU + CPU-mapped model buffers (same model weights, placement split): "
@@ -752,11 +782,12 @@ def estimate_optimal_parameters(
         print(f"Estimated KV cache at fixed context: {target_kv_mib:,.2f} MiB")
         print(f"KV projection method: {kv_projection_method}")
     print(
-        "Other GPU buffers: "
+        "Other device buffers: "
         f"rotation {rotation_mib:,.2f} + recurrent/RS {recurrent_mib:,.2f} + "
         f"compute {compute_mib:,.2f} + output {output_mib:,.2f} = "
         f"{other_gpu_mib:,.2f} MiB"
     )
+    print(f"Other host buffers (system RAM): {other_host_mib:,.2f} MiB")
     print(f"VRAM safety margin: {VRAM_SAFETY_MARGIN_MIB:,.2f} MiB")
     print(
         f"Current config: N_GPU_LAYERS={current_n_gpu_layers}, "
@@ -776,6 +807,20 @@ def estimate_optimal_parameters(
         print("\n[RECOMMENDATION]")
         print(reason)
         print("No runtime profile was updated from this unsuccessful load.")
+        print("=" * 76)
+        return report
+
+    if cpu_only_load:
+        reason = (
+            "CPU-only placement detected: llama.cpp reports zero layers on a device and "
+            "model weights in host memory. GPU placement recommendations are not applicable; "
+            "the measured KV cache and host allocations are reported separately."
+        )
+        report["recommendation_status"] = "cpu_only"
+        report["recommendation_reason"] = reason
+        print("\n[RECOMMENDATION]")
+        print(reason)
+        print("No device-memory recommendation was generated for this CPU-only load.")
         print("=" * 76)
         return report
 

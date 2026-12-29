@@ -7,6 +7,7 @@ import sqlite3
 import uuid
 from typing import Any
 from ..knowledge_common import _now
+from ..knowledge_common import _numbered_copy_filename
 from ..knowledge_common import _stable_document_id
 
 
@@ -489,12 +490,10 @@ class TopicOperations:
                         break
 
                 if collision_path:
-                    stem, suffix = resolved.stem, resolved.suffix
-                    number = 2
-                    suggested = f"{stem} ({number}){suffix}"
-                    while suggested.casefold() in reserved_names[scope_id] or (resolved.parent / suggested).exists():
-                        number += 1
-                        suggested = f"{stem} ({number}){suffix}"
+                    suggested = _numbered_copy_filename(resolved.name, reserved_names[scope_id])
+                    while (resolved.parent / suggested).exists():
+                        reserved_names[scope_id].add(suggested.casefold())
+                        suggested = _numbered_copy_filename(resolved.name, reserved_names[scope_id])
                     reserved_names[scope_id].add(suggested.casefold())
                     conflicts.append({
                         "path": str(resolved),

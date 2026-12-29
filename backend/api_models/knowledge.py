@@ -105,11 +105,11 @@ class KnowledgeIngestionDuplicateDecision(BaseModel):
     incoming_path: str = Field(min_length=1, max_length=4096)
     existing_path: str = Field(min_length=1, max_length=4096)
     topic_id: str | None = Field(default=None, max_length=128)
-    action: Literal["copy", "overwrite"]
+    action: Literal["copy", "reuse", "overwrite"]
 
 
 class KnowledgeIngestionDuplicateResolveRequest(BaseModel):
-    """Apply explicit copy/overwrite decisions to ingestion filename conflicts."""
+    """Apply explicit reuse/copy/overwrite decisions to ingestion filename conflicts."""
 
     library_id: str = Field(min_length=1, max_length=128)
     mode: Literal["parse", "embed", "parse_and_embed"]
@@ -129,7 +129,7 @@ class KnowledgeImportRequest(BaseModel):
 
 
 class KnowledgeImportResolveRequest(BaseModel):
-    """Apply one overwrite/copy choice per duplicate SHA group in a staged batch."""
+    """Apply one reuse/copy choice per duplicate SHA group in a staged batch."""
 
     batch_id: str = Field(min_length=32, max_length=32, pattern=r"^[0-9a-f]{32}$")
     choices: dict[str, str] = Field(default_factory=dict)

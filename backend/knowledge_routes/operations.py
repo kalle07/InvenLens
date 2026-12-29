@@ -15,7 +15,7 @@ from ..api_models.knowledge import (
     KnowledgeMaintenanceRequest, KnowledgeModelRequest, KnowledgeRefreshAllRequest,
 )
 from ..gpu_lifecycle import GPU_LIFECYCLE_LOCK
-from ..knowledge_common import KNOWLEDGE_ROOT, KnowledgeDuplicateFilenameError, _stable_document_id
+from ..knowledge_common import KNOWLEDGE_ROOT, KnowledgeDuplicateFilenameError, _sha256_file, _stable_document_id
 from ..session import get_session_store
 from .common import (
     _finish_knowledge_operation, _knowledge_operation_check,
@@ -365,6 +365,14 @@ def knowledge_ingest(body: KnowledgeIngestRequest, request: Request) -> dict[str
                 managed_import and existing_path.is_file()
                 and service.store.get_document(_stable_document_id(str(existing_path)))
             )
+            incoming_path = Path(str(conflict.get("path") or "")).expanduser().resolve()
+            try:
+                conflict["identical_content"] = bool(
+                    incoming_path.is_file() and existing_path.is_file()
+                    and _sha256_file(incoming_path) == _sha256_file(existing_path)
+                )
+            except OSError:
+                conflict["identical_content"] = False
             conflicts.append(conflict)
         raise HTTPException(status_code=409, detail={
             "code": "duplicate_filename",

@@ -16,6 +16,7 @@ class ModelRuntimeSettings(BaseModel):
     """User-adjustable settings collected in the pre-load sidebar."""
 
     gpu_vram_gib: float = Field(default=16.0, gt=0, le=128)
+    memory_budget_gib: float | None = Field(default=None, gt=0, le=128)
     n_ctx: int = Field(ge=256)
     n_gpu_layers: int = Field(default=-1, ge=-1, le=4096)
     type_k: Literal["f32", "f16", "bf16", "q8_0", "q5_1", "q5_0", "q4_1", "q4_0"] = "q8_0"

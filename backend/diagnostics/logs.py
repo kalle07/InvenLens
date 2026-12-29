@@ -230,6 +230,7 @@ def format_model_parameter_check(
         ("load_mode", "load_mode", CHAT_LOAD_MODE_NAME, "enum", "LLAMA_LOAD_MODE_"),
         ("lazy_mode", "lazy_mode", LAZY_MODE, "enum", "LLAMA_LAZY_MODE_"),
         ("verbosity", "verbosity", None, "value", ""),
+        ("n_threads_batch", "n_threads_batch", None, "value", ""),
         ("kv_unified", "kv_unified", None, "bool", ""),
         ("type_k", "type_k", dynamic_type_k, "kv", ""),
         ("type_v", "type_v", dynamic_type_v, "kv", ""),

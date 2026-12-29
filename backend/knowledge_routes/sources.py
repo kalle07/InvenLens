@@ -22,7 +22,7 @@ from ..api_models.knowledge import (
     KnowledgeImportResolveRequest, KnowledgeIngestionDuplicateResolveRequest,
     KnowledgeLocalImportRequest, KnowledgeHelperImportAckRequest, KnowledgeScanRequest,
 )
-from ..knowledge_common import KNOWLEDGE_ROOT, _stable_document_id
+from ..knowledge_common import KNOWLEDGE_ROOT, _numbered_copy_filename, _sha256_file, _stable_document_id
 from ..local_import_helper import (
     acknowledge_helper_import, enqueue_helper_import, helper_state_root,
     list_pending_helper_imports, read_import_helper_token,
@@ -342,10 +342,13 @@ def _stage_batch(
         raise
 
 
-def _unique_copy_destination(import_root: Path, batch_id: str, item: dict[str, Any]) -> Path:
-    """Choose a unique mirrored path for a deliberate physical duplicate."""
+def _unique_copy_destination(
+    import_root: Path, batch_id: str, item: dict[str, Any], filename: str | None = None,
+) -> Path:
+    """Choose a managed path and visibly numbered filename for a physical duplicate."""
+    copy_name = _safe_import_filename(filename or str(item["name"]))
     relative = _mirror_relative_path(
-        item.get("original_path"), item.get("relative_path") or item["name"], item["name"]
+        item.get("original_path"), item.get("relative_path") or item["name"], copy_name
     )
     return import_root / "copies" / batch_id / item["id"] / relative
 
@@ -353,7 +356,7 @@ def _unique_copy_destination(import_root: Path, batch_id: str, item: dict[str, A
 def _commit_staged_batch(
     batch_id: str, import_root: Path, store: Any, choices: dict[str, str],
 ) -> dict[str, Any]:
-    """Commit staged sources using the per-SHA overwrite/copy decisions."""
+    """Commit staged sources using the per-SHA reuse/copy decisions."""
     stage_dir = (import_root / ".staging" / batch_id).resolve()
     try:
         stage_dir.relative_to((import_root / ".staging").resolve())
@@ -367,13 +370,21 @@ def _commit_staged_batch(
     duplicate_groups = list(manifest.get("duplicates") or [])
     duplicate_sha = {str(group["sha256"]) for group in duplicate_groups}
     for sha256 in duplicate_sha:
-        if choices.get(sha256) not in {"overwrite", "copy"}:
-            raise HTTPException(status_code=422, detail=f"Choose overwrite or copy for SHA-256 {sha256}.")
+        if choices.get(sha256) not in {"reuse", "overwrite", "copy"}:
+            raise HTTPException(status_code=422, detail=f"Choose reuse or copy for SHA-256 {sha256}.")
     if set(choices) - duplicate_sha:
         raise HTTPException(status_code=422, detail="An import decision refers to an unknown SHA-256 group.")
 
     import_root.mkdir(parents=True, exist_ok=True)
     paths_by_id: dict[str, str] = {}
+    copy_results: list[dict[str, str]] = []
+    # Copies need a distinct, human-readable basename as well as a distinct
+    # storage path. Use the persisted import index so repeated copies progress
+    # from name(1).pdf to name(2).pdf instead of remaining visually identical.
+    used_copy_names = {
+        Path(str(row.get("path") or "")).name.casefold()
+        for row in store.list_imported_sources() if row.get("path")
+    }
     created = 0
     reused = 0
     source_hashes: list[dict[str, str]] = []
@@ -383,7 +394,11 @@ def _commit_staged_batch(
 
     try:
         for sha256, group_items in grouped.items():
-            policy = choices.get(sha256, "copy")
+            requested_policy = choices.get(sha256, "copy")
+            # "overwrite" remains accepted for an older local client, but these
+            # byte-identical import groups only reuse one physical source; they
+            # never need to rewrite an existing file.
+            policy = "overwrite" if requested_policy in {"reuse", "overwrite"} else "copy"
             existing = [
                 row for row in store.get_imported_sources_by_sha(sha256)
                 if Path(str(row.get("path") or "")).is_file()
@@ -419,7 +434,9 @@ def _commit_staged_batch(
                 )
                 destination = import_root / relative
                 if policy == "copy" and (sha256 in duplicate_sha):
-                    destination = _unique_copy_destination(import_root, batch_id, item)
+                    copy_name = _numbered_copy_filename(str(item["name"]), used_copy_names)
+                    used_copy_names.add(copy_name.casefold())
+                    destination = _unique_copy_destination(import_root, batch_id, item, copy_name)
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 if destination.exists():
                     try:
@@ -454,12 +471,16 @@ def _commit_staged_batch(
                     item.get("original_path"),
                 )
                 paths_by_id[item["id"]] = str(destination.resolve())
+                if policy == "copy" and sha256 in duplicate_sha:
+                    copy_results.append({
+                        "path": str(destination.resolve()), "name": destination.name,
+                    })
                 created += 1
                 source_hashes.append({"path": str(destination.resolve()), "sha256": sha256})
         ordered_paths = list(dict.fromkeys(paths_by_id[item["id"]] for item in items))
         return {
             "paths": ordered_paths, "uploaded": created, "reused": reused,
-            "source_hashes": source_hashes, "storage_path": str(import_root),
+            "copies": copy_results, "source_hashes": source_hashes, "storage_path": str(import_root),
             "requires_duplicate_decision": False,
         }
     finally:
@@ -539,6 +560,24 @@ def knowledge_resolve_ingestion_duplicates(
     for key, decision in decision_by_key.items():
         incoming = Path(decision.incoming_path).expanduser().resolve()
         existing = Path(decision.existing_path).expanduser().resolve()
+        if decision.action == "reuse":
+            if not existing.is_file() or store.get_document(_stable_document_id(str(existing))) is None:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"The existing Library document '{existing.name}' is no longer available. Refresh and retry.",
+                )
+            if existing.suffix.lower() != incoming.suffix.lower():
+                raise HTTPException(status_code=422, detail="A duplicate can only reuse a file with the same type.")
+            try:
+                identical_content = _sha256_file(incoming) == _sha256_file(existing)
+            except OSError as exc:
+                raise HTTPException(status_code=409, detail=f"Could not recheck duplicate content: {exc}") from exc
+            if not identical_content:
+                raise HTTPException(
+                    status_code=409,
+                    detail="The files are no longer byte-identical. Refresh the queue and choose Copy or Overwrite where allowed.",
+                )
+            continue
         if decision.action != "overwrite":
             continue
         if body.mode == "embed" and incoming.suffix.lower() == ".pdf":
@@ -572,7 +611,13 @@ def knowledge_resolve_ingestion_duplicates(
         conflict = conflicts_by_key[key]
         incoming = Path(decision.incoming_path).expanduser().resolve()
         existing = Path(decision.existing_path).expanduser().resolve()
-        if decision.action == "copy":
+        if decision.action == "reuse":
+            resolved_path = existing
+            results.append({
+                "incoming_path": str(incoming), "path": str(resolved_path),
+                "action": "reuse", "name": existing.name,
+            })
+        elif decision.action == "copy":
             destination = import_root / "copies" / copy_batch / uuid.uuid4().hex / _safe_import_filename(
                 str(conflict.get("suggested_name") or incoming.name)
             )
@@ -756,10 +801,10 @@ async def knowledge_upload(
 
 @router.post("/api/knowledge/import/resolve")
 def knowledge_resolve_import(body: KnowledgeImportResolveRequest, request: Request) -> dict[str, Any]:
-    """Commit a staged import after per-SHA overwrite/copy decisions."""
+    """Commit a staged import after per-SHA reuse/copy decisions."""
     for sha256, choice in body.choices.items():
-        if not re.fullmatch(r"[0-9a-f]{64}", sha256) or choice not in {"overwrite", "copy"}:
-            raise HTTPException(status_code=422, detail="Duplicate choices must map SHA-256 values to overwrite or copy.")
+        if not re.fullmatch(r"[0-9a-f]{64}", sha256) or choice not in {"reuse", "overwrite", "copy"}:
+            raise HTTPException(status_code=422, detail="Duplicate choices must map SHA-256 values to reuse or copy.")
     return _commit_staged_batch(
         body.batch_id, KNOWLEDGE_ROOT / "imports", _knowledge_service(request.app).store,
         {key.lower(): value for key, value in body.choices.items()},

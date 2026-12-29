@@ -6,6 +6,7 @@ Tensor payloads are never loaded during inspection.
 
 from __future__ import annotations
 
+import os
 import re
 import struct
 from pathlib import Path
@@ -16,7 +17,9 @@ try:
 except ImportError:  # pragma: no cover - depends on the user's environment
     GGUFParser = None  # type: ignore[assignment,misc]
 
-from .gpu_memory import detect_free_vram
+from .gpu_memory import (
+    detect_available_ram_mib, detect_free_vram, uses_system_ram_budget,
+)
 from .metadata import (
     _as_int,
     _first_value,
@@ -32,6 +35,8 @@ from .placement import (
     _INITIAL_RUNTIME_BUFFER_MIB,
     _INITIAL_SAFETY_MARGIN_MIB,
     _INITIAL_VRAM_GIB,
+    _INITIAL_RAM_GIB,
+    _INITIAL_RAM_SAFETY_MARGIN_MIB,
     _estimate_kv_cache_mib,
     _file_size_gpu_guess,
     _quantized_cache_bytes_per_value,
@@ -391,17 +396,43 @@ def inspect_gguf_model(model_path: str | Path) -> dict[str, Any]:
         flat, ("full_attention_interval",)
     )
     full_attention_interval = _as_int(full_attention_interval_value)
-    # Use the currently free VRAM reported by either vendor utility when
-    # available. Each probe is independent; a failure simply leaves the
-    # existing 16 GiB planning fallback in place.
-    gpu_memory = detect_free_vram()
-    detected_free_vram_mib = gpu_memory.get("free_vram_mib")
-    if detected_free_vram_mib is not None:
-        initial_vram_gib = min(128.0, float(detected_free_vram_mib) / 1024)
-        vram_budget_source = "live_free_vram"
+    # CPU-only and integrated-GPU/CPU-offload modes size model placement from
+    # psutil's currently available system RAM. Discrete GPUs continue to use
+    # the selected device's free VRAM.
+    system_ram_mode = uses_system_ram_budget()
+    selected_backend = os.environ.get(
+        "INVENLENS_COMPUTE_DEVICE_BACKEND", ""
+    ).strip().casefold()
+    detected_free_vram_mib = None
+    detected_available_ram_mib = None
+    vram_probe_sources: list[str] = []
+    vram_probe_gpu_count = 0
+
+    if system_ram_mode:
+        detected_available_ram_mib = detect_available_ram_mib()
+        if detected_available_ram_mib is not None and detected_available_ram_mib > 0:
+            initial_memory_gib = max(0.01, min(128.0, detected_available_ram_mib / 1024.0))
+            memory_budget_source = "psutil_virtual_memory_available"
+        else:
+            initial_memory_gib = _INITIAL_RAM_GIB
+            memory_budget_source = "fallback_system_ram"
+        memory_budget_kind = "system_ram"
+        memory_safety_margin_mib = _INITIAL_RAM_SAFETY_MARGIN_MIB
+        vram_budget_source = "cpu_only" if selected_backend == "cpu" else "integrated_cpu_offload"
     else:
-        initial_vram_gib = _INITIAL_VRAM_GIB
-        vram_budget_source = "fallback_estimate"
+        gpu_memory = detect_free_vram()
+        detected_free_vram_mib = gpu_memory.get("free_vram_mib")
+        vram_probe_sources = list(gpu_memory.get("sources") or [])
+        vram_probe_gpu_count = int(gpu_memory.get("gpu_count") or 0)
+        if detected_free_vram_mib is not None:
+            initial_memory_gib = max(0.01, min(128.0, float(detected_free_vram_mib) / 1024))
+            vram_budget_source = "live_free_vram"
+        else:
+            initial_memory_gib = _INITIAL_VRAM_GIB
+            vram_budget_source = "fallback_estimate"
+        memory_budget_kind = "vram"
+        memory_budget_source = vram_budget_source
+        memory_safety_margin_mib = _INITIAL_SAFETY_MARGIN_MIB
 
     file_size_guess = _file_size_gpu_guess(
         file_size_bytes=file_size,
@@ -417,13 +448,26 @@ def inspect_gguf_model(model_path: str | Path) -> dict[str, Any]:
         embedding_length=_as_int(embedding_value),
         key_length=_as_int(key_length_value),
         value_length=_as_int(value_length_value),
-        gpu_vram_gib=initial_vram_gib,
+        gpu_vram_gib=initial_memory_gib,
+        memory_budget_kind=memory_budget_kind,
+        memory_safety_margin_mib=memory_safety_margin_mib,
     )
+    if system_ram_mode and memory_budget_source == "fallback_system_ram":
+        file_size_guess["note"] += (
+            " psutil could not report available RAM, so an 8 GiB fallback budget was used."
+        )
     file_size_guess.update({
         "detected_free_vram_mib": detected_free_vram_mib,
+        "detected_available_ram_mib": (
+            round(detected_available_ram_mib, 2)
+            if detected_available_ram_mib is not None else None
+        ),
+        "memory_budget_kind": memory_budget_kind,
+        "memory_budget_source": memory_budget_source,
         "vram_budget_source": vram_budget_source,
-        "vram_probe_sources": list(gpu_memory.get("sources") or []),
-        "vram_probe_gpu_count": int(gpu_memory.get("gpu_count") or 0),
+        "vram_probe_sources": vram_probe_sources,
+        "vram_probe_gpu_count": vram_probe_gpu_count,
+        "selected_backend": selected_backend or None,
     })
     suggested_n_gpu_layers = int(file_size_guess["suggested_n_gpu_layers"])
 
@@ -530,13 +574,22 @@ def inspect_gguf_model(model_path: str | Path) -> dict[str, Any]:
         "file_size_gpu_guess": file_size_guess,
         "metadata_summary": relevant_metadata,
         "defaults": {
-            "gpu_vram_gib": float(file_size_guess["assumed_vram_gib"]),
+            # Kept under the existing API field for compatibility; the UI labels
+            # it as RAM or VRAM according to memory_budget_kind.
+            "gpu_vram_gib": (
+                float(file_size_guess["assumed_vram_gib"])
+                if memory_budget_kind == "vram" else _INITIAL_VRAM_GIB
+            ),
+            "memory_budget_gib": (
+                float(file_size_guess["assumed_system_ram_gib"])
+                if memory_budget_kind == "system_ram" else None
+            ),
             "n_ctx": initial_context,
             "n_gpu_layers": suggested_n_gpu_layers,
             "type_k": "q8_0",
             "type_v": "q8_0",
             "kv_unified": True,
-            "offload_kqv": True,
+            "offload_kqv": selected_backend != "cpu",
             "cpu_moe": False,
             "n_cpu_moe": int(file_size_guess["suggested_n_cpu_moe"]),
             "moe_cache_size_gib": 0.0,

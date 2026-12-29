@@ -2,15 +2,41 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
+import os
 import re
 import shutil
 import subprocess
 from collections.abc import Mapping
 from typing import Any
 
+from ..resource_limits import available_memory_bytes
+
 _MIB = 1024 * 1024
-_PROBE_TIMEOUT_SECONDS = 1
+_PROBE_TIMEOUT_SECONDS = 5
+
+
+def uses_system_ram_budget(environ: Mapping[str, str] | None = None) -> bool:
+    """Return whether the selected placement keeps model weights in host RAM."""
+    source = os.environ if environ is None else environ
+    backend = str(source.get("INVENLENS_COMPUTE_DEVICE_BACKEND", "")).strip().casefold()
+    use_ram = str(
+        source.get("INVENLENS_COMPUTE_DEVICE_USE_SYSTEM_RAM_BUDGET", "")
+    ).strip().casefold()
+    return backend == "cpu" or use_ram in {"1", "true", "yes", "on"}
+
+
+def detect_available_ram_mib() -> float | None:
+    """Return psutil's currently available physical RAM in MiB, when measurable."""
+    try:
+        available = available_memory_bytes()
+    except Exception:
+        return None
+    if available is None or available <= 0:
+        return None
+    return available / _MIB
 
 
 def _run(command: list[str]) -> str:
@@ -24,11 +50,42 @@ def _run(command: list[str]) -> str:
 
 
 def _nvidia_free_vram() -> tuple[int, int] | None:
-    """Return (free MiB, GPU count) from NVIDIA's nvidia-smi, when available."""
+    """Return free NVIDIA memory, restricted to the selected CUDA GPU if set."""
     executable = shutil.which("nvidia-smi")
     if not executable:
         return None
 
+    selected_backend = os.environ.get("INVENLENS_COMPUTE_DEVICE_BACKEND", "").casefold()
+    if selected_backend and selected_backend != "cuda":
+        return None
+
+    if selected_backend == "cuda":
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+        tokens = {item.strip().casefold() for item in visible.split(",") if item.strip()}
+        if not tokens:
+            return None
+        output = _run([
+            executable,
+            "--query-gpu=index,uuid,memory.free",
+            "--format=csv,noheader,nounits",
+        ])
+        selected_values: list[int] = []
+        for row in csv.reader(io.StringIO(output), skipinitialspace=True):
+            if len(row) < 3:
+                continue
+            index = row[0].strip().casefold()
+            uuid = row[1].strip().casefold()
+            if index not in tokens and uuid not in tokens:
+                continue
+            try:
+                free_mib = int(row[2].strip())
+            except ValueError:
+                continue
+            if free_mib >= 0:
+                selected_values.append(free_mib)
+        return (sum(selected_values), len(selected_values)) if selected_values else None
+
+    # Legacy path for callers outside the InvenLens device-selection startup.
     output = _run([
         executable,
         "--query-gpu=memory.free",
@@ -150,13 +207,78 @@ def _amd_free_vram() -> tuple[int, int] | None:
     return free_bytes // _MIB, len(devices)
 
 
-def detect_free_vram() -> dict[str, Any]:
-    """Probe NVIDIA and AMD independently and combine successful readings.
+def _selected_device_snapshot() -> int | None:
+    """Return the startup free-memory snapshot for the selected accelerator."""
+    raw_value = os.environ.get("INVENLENS_COMPUTE_DEVICE_FREE_MEMORY_MIB", "").strip()
+    try:
+        value = int(raw_value)
+    except ValueError:
+        return None
+    return value if value >= 0 else None
 
-    Each vendor probe is optional. A missing executable, unsupported output,
-    timeout, or command failure is silently ignored so the other vendor can
-    still contribute its reading.
+
+def detect_free_vram() -> dict[str, Any]:
+    """Probe free VRAM for the selected device, or combine vendors in legacy mode.
+
+    A selected CUDA device is queried live by UUID/index, with its startup
+    discovery reading as fallback. A selected Vulkan device uses its GGML
+    startup memory reading because vendor utilities can report unrelated GPUs.
+    CPU mode has no GPU budget. Without an InvenLens device selection, retain
+    the original best-effort NVIDIA/AMD aggregation.
     """
+    selected_backend = os.environ.get("INVENLENS_COMPUTE_DEVICE_BACKEND", "").casefold()
+    if selected_backend == "cpu":
+        return {
+            "free_vram_mib": None,
+            "gpu_count": 0,
+            "sources": ["CPU selected; GPU placement is disabled"],
+            "selected_backend": "cpu",
+        }
+
+    if selected_backend == "vulkan":
+        free_mib = _selected_device_snapshot()
+        if free_mib is not None:
+            return {
+                "free_vram_mib": free_mib,
+                "gpu_count": 1,
+                "sources": ["Selected Vulkan device (startup GGML memory reading)"],
+                "selected_backend": "vulkan",
+            }
+        return {
+            "free_vram_mib": None,
+            "gpu_count": 0,
+            "sources": [],
+            "selected_backend": "vulkan",
+        }
+
+    if selected_backend == "cuda":
+        try:
+            result = _nvidia_free_vram()
+        except Exception:
+            result = None
+        if result is not None:
+            free_mib, gpu_count = result
+            return {
+                "free_vram_mib": free_mib,
+                "gpu_count": gpu_count,
+                "sources": ["Selected NVIDIA GPU (nvidia-smi)"],
+                "selected_backend": "cuda",
+            }
+        free_mib = _selected_device_snapshot()
+        if free_mib is not None:
+            return {
+                "free_vram_mib": free_mib,
+                "gpu_count": 1,
+                "sources": ["Selected CUDA device (startup memory reading; live probe unavailable)"],
+                "selected_backend": "cuda",
+            }
+        return {
+            "free_vram_mib": None,
+            "gpu_count": 0,
+            "sources": [],
+            "selected_backend": "cuda",
+        }
+
     readings: list[tuple[str, int, int]] = []
     for name, probe in (("NVIDIA (nvidia-smi)", _nvidia_free_vram), ("AMD (rocm-smi)", _amd_free_vram)):
         try:
@@ -176,10 +298,13 @@ def detect_free_vram() -> dict[str, Any]:
             "free_vram_mib": None,
             "gpu_count": 0,
             "sources": [],
+            "selected_backend": "",
         }
 
     return {
         "free_vram_mib": total_free_mib,
         "gpu_count": sum(item[2] for item in readings),
         "sources": [item[0] for item in readings],
+        "selected_backend": "",
     }
+

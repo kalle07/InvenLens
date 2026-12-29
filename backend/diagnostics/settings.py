@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from ..config import (
@@ -36,11 +37,25 @@ def _recommended_settings_payload(
     overrides: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build JSON-safe GUI settings from current values plus measured overrides."""
+    uses_system_ram_budget = (
+        os.environ.get("INVENLENS_COMPUTE_DEVICE_BACKEND", "").strip().casefold() == "cpu"
+        or os.environ.get(
+            "INVENLENS_COMPUTE_DEVICE_USE_SYSTEM_RAM_BUDGET", "0"
+        ).strip().casefold() in {"1", "true", "yes", "on"}
+    )
     payload = {
         "gpu_vram_gib": (
-            round(float(total_vram_mib) / 1024, 3)
-            if total_vram_mib is not None
-            else float(current.get("gpu_vram_gib", 16.0))
+            float(current.get("gpu_vram_gib", 16.0))
+            if uses_system_ram_budget
+            else (
+                round(float(total_vram_mib) / 1024, 3)
+                if total_vram_mib is not None
+                else float(current.get("gpu_vram_gib", 16.0))
+            )
+        ),
+        "memory_budget_gib": (
+            float(current["memory_budget_gib"])
+            if current.get("memory_budget_gib") is not None else None
         ),
         "n_ctx": int(current["n_ctx"]),
         "n_gpu_layers": int(current.get("n_gpu_layers", N_GPU_LAYERS)),

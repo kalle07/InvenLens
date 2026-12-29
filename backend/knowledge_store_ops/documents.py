@@ -9,6 +9,7 @@ from ..knowledge_common import CHUNKER_VERSION
 from ..knowledge_common import PARSER_VERSION
 from ..knowledge_common import KnowledgeDuplicateFilenameError
 from ..knowledge_common import _now
+from ..knowledge_common import _numbered_copy_filename
 from ..knowledge_common import _sha256_file
 from ..knowledge_common import _stable_document_id
 
@@ -114,15 +115,10 @@ class DocumentOperations:
             and Path(str(row["source_path"])).name.casefold() == incoming_name
         ), None)
         if duplicate:
-            stem, suffix = Path(str(target_name)).stem, Path(str(target_name)).suffix
             used_names = {
                 Path(str(row["source_path"])).name.casefold() for row in existing_rows
             }
-            number = 2
-            suggested_name = f"{stem} ({number}){suffix}"
-            while suggested_name.casefold() in used_names:
-                number += 1
-                suggested_name = f"{stem} ({number}){suffix}"
+            suggested_name = _numbered_copy_filename(str(target_name), used_names)
             raise KnowledgeDuplicateFilenameError([{
                 "path": str(target_name), "file_name": Path(str(target_name)).name,
                 "topic_id": topic_id, "topic_name": str(topic_name),

@@ -32,7 +32,10 @@ from .dense import (
 from .gpu import (
     _device_info,
     _last_int,
-    _max_per_cuda_device,
+    _max_per_device,
+    _memory_buffer_totals,
+    _sum_per_host,
+    _is_host_memory_label,
     _model_parameter_label,
     _numeric_values,
     _sum_mib,
