@@ -252,6 +252,145 @@ function markdownWithMath(source) {
   return DOMPurify.sanitize(html);
 }
 
+
+/**
+ * Finds the prefix of a streaming Markdown source that Marked can safely render
+ * without needing to revise the final, still-growing block.
+ *
+ * Marked's lexer groups multi-line constructs (lists, blockquotes, tables and
+ * fenced code) into block tokens. We commit every complete block before the
+ * final token. A single block is committed at a trailing blank-line boundary,
+ * except lists, blockquotes and HTML blocks which may legally continue across
+ * blank lines.
+ *
+ * @param {string} source - Unrendered Markdown source.
+ * @param {boolean} finished - Whether generation has ended.
+ * @returns {number} Safe source prefix length.
+ */
+function completeMarkdownPrefixLength(source, finished = false) {
+  if (!source) return 0;
+  if (finished) return source.length;
+  if (/^\s{0,3}\[[^\]]+\]:/m.test(source)
+      || /\[[^\]\n]+\](?!\s*\()/m.test(source)) return 0;
+  if (!window.marked || typeof window.marked.lexer !== 'function') return 0;
+
+  let tokens;
+  try {
+    tokens = window.marked.lexer(source);
+  } catch (error) {
+    console.debug('Incremental Markdown lexer deferred an incomplete block:', error);
+    return 0;
+  }
+  if (!Array.isArray(tokens) || !tokens.length) return 0;
+
+  let offset = 0;
+  const blocks = [];
+  for (const token of tokens) {
+    const raw = typeof token.raw === 'string' ? token.raw : '';
+    const start = offset;
+    offset += raw.length;
+    if (token.type !== 'space' && raw) {
+      blocks.push({type: token.type, start, end: offset});
+    }
+  }
+  if (offset !== source.length || !blocks.length) return 0;
+
+  // When a subsequent block starts, all earlier blocks are complete. Keeping
+  // the last block pending also protects open fences and unfinished HTML.
+  if (blocks.length > 1) return blocks[blocks.length - 1].start;
+
+  const last = blocks[0];
+  const hasTrailingBlankLine = /\n[\t ]*\n[\t ]*$/.test(source);
+  if (!hasTrailingBlankLine) return 0;
+  if (['list', 'blockquote', 'html'].includes(last.type)) return 0;
+  if (last.type === 'code') {
+    const openingFence = source.match(/^ {0,3}(`{3,}|~{3,})/);
+    if (openingFence) {
+      const marker = openingFence[1][0];
+      const minimumLength = openingFence[1].length;
+      const closingFence = new RegExp(
+        `^ {0,3}${marker === '`' ? '`' : '~'}{${minimumLength},}[\t ]*$`,
+        'm'
+      );
+      if (!closingFence.test(source.slice(openingFence[0].length))) return 0;
+    }
+  }
+  // Include trailing whitespace with the completed block; leaving it in the
+  // pending text node would display an extra literal blank line after the
+  // rendered paragraph/list boundary.
+  return source.length;
+}
+
+/**
+ * Starts an incremental Markdown renderer for one message container.
+ *
+ * @param {HTMLElement} container - Target message content element.
+ * @returns {Object} Incremental renderer state.
+ */
+function createIncrementalMarkdownRenderer(container) {
+  container.replaceChildren();
+  const pending = document.createElement('span');
+  pending.className = 'message-stream-pending';
+  container.appendChild(pending);
+  return {container, pending, source: '', renderedLength: 0, finished: false};
+}
+
+/**
+ * Appends Markdown source while rendering only completed blocks.
+ *
+ * Completed blocks are sanitized and syntax-highlighted once, then retained in
+ * the DOM. Only the unfinished tail is updated during subsequent stream events.
+ *
+ * @param {Object} renderer - State returned by createIncrementalMarkdownRenderer.
+ * @param {string} delta - Newly received source text.
+ * @param {boolean} finished - Whether this is the final update.
+ * @returns {void}
+ */
+function appendIncrementalMarkdown(renderer, delta = '', finished = false) {
+  if (!renderer || renderer.finished) return;
+  if (delta) renderer.source += String(delta);
+  const unrendered = renderer.source.slice(renderer.renderedLength);
+  // Markdown block boundaries require line breaks. Avoid invoking the lexer
+  // for ordinary text deltas; inspect the active tail only when a newline
+  // arrives or generation finishes.
+  const shouldInspectBlocks = finished || /\n/.test(delta);
+  const commitLength = shouldInspectBlocks
+    ? completeMarkdownPrefixLength(unrendered, finished)
+    : 0;
+
+  if (commitLength > 0) {
+    const completedSource = unrendered.slice(0, commitLength);
+    const template = document.createElement('template');
+    template.innerHTML = markdownWithMath(completedSource);
+    const fragment = template.content;
+    highlightCode(fragment);
+    const remainder = renderer.source.slice(renderer.renderedLength + commitLength);
+    const nextPending = document.createElement('span');
+    nextPending.className = 'message-stream-pending';
+    renderer.pending.replaceWith(fragment, nextPending);
+    renderer.pending = nextPending;
+    renderer.renderedLength += commitLength;
+    if (remainder) nextPending.appendChild(document.createTextNode(remainder));
+  } else if (delta && !finished) {
+    // Add each plain-text delta directly. This avoids rewriting a growing
+    // pending string and keeps the visible tail cheap even for long paragraphs.
+    renderer.pending.appendChild(document.createTextNode(String(delta)));
+  }
+
+  const remainder = renderer.source.slice(renderer.renderedLength);
+  if (finished) {
+    if (remainder.trim()) {
+      const template = document.createElement('template');
+      template.innerHTML = markdownWithMath(remainder);
+      const fragment = template.content;
+      highlightCode(fragment);
+      renderer.pending.before(fragment);
+    }
+    renderer.pending.remove();
+    renderer.finished = true;
+  }
+}
+
 /**
  * Applies syntax highlighting to code blocks inside a rendered message.
  *

@@ -10,7 +10,7 @@
   <link rel="icon" type="image/png" sizes="48x48" href="/static/icons/invenlens-48.png?v=2">
   <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/invenlens-180.png?v=2">
   <link rel="manifest" href="/static/icons/site.webmanifest?v=2">
-  <link rel="stylesheet" href="/static/style.css?v=76">
+  <link rel="stylesheet" href="/static/style.css?v=77">
 
   <script>
     window.MathJax = {
@@ -35,15 +35,15 @@
   <script defer src="/static/js/app-operations.js?v=4"></script>
   <script defer src="/static/js/app-knowledge-library-sync.js?v=1"></script>
   <script defer src="/static/js/app-state.js?v=12"></script>
-  <script defer src="/static/js/app-markdown.js?v=3"></script>
-  <script defer src="/static/js/app-messages.js?v=12"></script>
+  <script defer src="/static/js/app-markdown.js?v=4"></script>
+  <script defer src="/static/js/app-messages.js?v=13"></script>
   <script defer src="/static/js/app-library.js?v=4"></script>
-  <script defer src="/static/js/app-chat.js?v=11"></script>
+  <script defer src="/static/js/app-chat.js?v=12"></script>
   <script defer src="/static/js/app-knowledge-tree.js?v=17"></script>
   <script defer src="/static/js/app-knowledge-ingestion.js?v=19"></script>
   <script defer src="/static/js/app-knowledge-registry.js?v=3"></script>
   <script defer src="/static/js/app-knowledge-events.js?v=5"></script>
-  <script defer src="/static/js/app-model.js?v=9"></script>
+  <script defer src="/static/js/app-model.js?v=10"></script>
   <script defer src="/static/js/app-chat-attachments.js?v=6"></script>
   <script defer src="/static/js/app-bootstrap.js?v=6"></script>
 </head>
@@ -329,7 +329,7 @@
     </div>
   </dialog>
 
-  <dialog id="knowledge-duplicate-import-dialog" class="knowledge-duplicate-import-dialog" aria-label="Duplicate source import decisions"></dialog>
+  <dialog id="knowledge-duplicate-import-dialog" class="knowledge-duplicate-import-dialog" aria-label="Knowledge duplicate file decisions"></dialog>
 
   <dialog id="knowledge-library-wizard" class="knowledge-library-wizard" aria-labelledby="knowledge-library-wizard-title">
     <form id="knowledge-library-wizard-form" class="knowledge-library-wizard-form">
@@ -593,9 +593,9 @@
         </section>
 
         <section id="setup-file-size-estimate" class="load-analysis-card">
-          <h3>First-load VRAM estimate</h3>
+          <h3 id="setup-file-size-estimate-title">First-load VRAM estimate</h3>
           <div id="setup-file-size-estimate-text" class="setting-note">Estimate based on the GGUF file size and a 16 GiB planning baseline.</div>
-          <div class="setting-note">Very rough starting estimate only. Actual llama.cpp allocations replace this estimate after the first load.</div>
+          <div id="setup-file-size-estimate-assumption" class="setting-note">Very rough starting VRAM estimate only. Actual llama.cpp allocations replace this estimate after the first load.</div>
         </section>
 
         <section id="load-analysis-card" class="load-analysis-card" hidden>
@@ -659,14 +659,14 @@
               <div><dt>GPU / physical layers</dt><dd id="load-layers">—</dd></div>
           </dl>
             </section>
-            <div class="setup-assumption">
-              Initial planning uses currently free VRAM from NVIDIA and/or AMD tools when available; otherwise it falls back to a 16 GiB estimate. The budget remains editable.
+            <div id="setup-placement-assumption" class="setup-assumption">
+              Initial planning uses currently free VRAM from the selected device when available; otherwise it falls back to a 16 GiB estimate. The budget remains editable.
             </div>
 
         <section class="settings-group">
           <h3>GPU and context</h3>
           <label class="setting-field">
-            <span>Available VRAM (GiB)</span>
+            <span id="setting-memory-budget-label">Available VRAM (GiB)</span>
             <input id="setting-vram-gib" type="number" min="0.01" max="128" step="0.5" value="16">
           </label>
           <label class="setting-field">

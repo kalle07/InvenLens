@@ -107,6 +107,7 @@ function addMessage(role, initialText = '', index = null, {pending = false, sour
   const message = {
     row, body, content, statsElement, thinkingElement, thinkingContent,
     text: initialText, thinkingText: String(thinking || ''), role,
+    markdownStream: null, thinkingMarkdownStream: null,
     index: Number(row.dataset.messageIndex), pending, sources: sources || [], sourceInfo, stats: null,
     plagiarismFindings: null, plagiarismElement: null
   };
@@ -143,10 +144,28 @@ function updateMessageThinking(message, text, finished = false) {
   message.thinkingElement.classList.toggle('is-pending', !finished);
   if (!window.marked || !window.DOMPurify) {
     message.thinkingContent.textContent = message.thinkingText;
+  } else if (message.thinkingMarkdownStream) {
+    const renderer = message.thinkingMarkdownStream;
+    const delta = message.thinkingText.startsWith(renderer.source)
+      ? message.thinkingText.slice(renderer.source.length)
+      : null;
+    if (delta === null) {
+      message.thinkingMarkdownStream = createIncrementalMarkdownRenderer(message.thinkingContent);
+      appendIncrementalMarkdown(message.thinkingMarkdownStream, message.thinkingText, finished);
+    } else {
+      appendIncrementalMarkdown(renderer, delta, finished);
+    }
+    if (finished) {
+      message.thinkingMarkdownStream = null;
+      typesetMath(message.thinkingContent);
+    }
+  } else if (!finished) {
+    message.thinkingMarkdownStream = createIncrementalMarkdownRenderer(message.thinkingContent);
+    appendIncrementalMarkdown(message.thinkingMarkdownStream, message.thinkingText, false);
   } else {
     message.thinkingContent.innerHTML = markdownWithMath(message.thinkingText);
     highlightCode(message.thinkingContent);
-    if (finished) typesetMath(message.thinkingContent);
+    typesetMath(message.thinkingContent);
   }
   scrollToBottom();
 }
@@ -200,9 +219,44 @@ function updateMessage(message, finished) {
     scrollToBottom();
     return;
   }
+  if (message.markdownStream) {
+    const renderer = message.markdownStream;
+    if (renderer.source === message.text) {
+      appendIncrementalMarkdown(renderer, '', finished);
+      if (finished) {
+        message.markdownStream = null;
+        typesetMath(message.content);
+      }
+      scrollToBottom();
+      return;
+    }
+    message.markdownStream = null;
+  }
   message.content.innerHTML = markdownWithMath(message.text);
   highlightCode(message.content);
   if (finished) typesetMath(message.content);
+  scrollToBottom();
+}
+
+/**
+ * Appends a newly received assistant text delta without re-rendering prior blocks.
+ *
+ * @param {Object} message - Assistant message record.
+ * @param {string} delta - Newly received response text.
+ * @returns {void}
+ */
+function appendMessageDelta(message, delta) {
+  const text = String(delta || '');
+  if (!text) return;
+  message.text += text;
+  if (!window.marked || !window.DOMPurify) {
+    message.content.textContent = message.text;
+  } else {
+    if (!message.markdownStream) {
+      message.markdownStream = createIncrementalMarkdownRenderer(message.content);
+    }
+    appendIncrementalMarkdown(message.markdownStream, text, false);
+  }
   scrollToBottom();
 }
 

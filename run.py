@@ -5,10 +5,12 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import multiprocessing
 import os
 from pathlib import Path
 import queue
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -29,12 +31,19 @@ from backend.model_downloads import (
     suggested_model,
 )
 from backend.model_locations import known_model_locations, remember_model_location
+from backend.model.device_activation import apply_device_environment
+from backend.model.device_preferences import (
+    load_preferred_device,
+    resolve_startup_device,
+    save_preferred_device,
+)
 from backend.storage.paths import APP_DATA_DIR
 
 
 HOST = "127.0.0.1"
 PORT = 7777
 RUNTIME_LOG_MAX_BYTES = 5 * 1024 * 1024
+DEVICE_PROBE_TIMEOUT_SECONDS = 25
 WINDOW_WIDTH = 610
 WINDOW_HEIGHT = 970
 _RUNTIME_LOG_STREAM: TextIO | None = None
@@ -260,7 +269,15 @@ def _format_model_initialization_result(payload: dict[str, Any]) -> str:
 class InvenLensDesktopApp:
     """Own the taskbar window, model downloads, and background Uvicorn server."""
 
-    def __init__(self, *, host: str, port: int) -> None:
+    def __init__(
+        self,
+        *,
+        host: str,
+        port: int,
+        device_inventory: dict[str, Any] | None = None,
+        active_device: dict[str, Any] | None = None,
+        device_selection_source: str | None = None,
+    ) -> None:
         # Import Tkinter here so importing run.py for diagnostics does not
         # require an active display server (the packaged Windows app has Tk).
         import tkinter as tk
@@ -272,6 +289,20 @@ class InvenLensDesktopApp:
         self.port = port
         self.url = f"http://{host}:{port}"
         self.data_directory = APP_DATA_DIR
+        self.device_inventory = device_inventory or {}
+        self.settings_directory = APP_DATA_DIR / "settings"
+        self.compute_device_preference = load_preferred_device(self.settings_directory)
+        resolved_device, resolved_source = resolve_startup_device(
+            self.device_inventory, self.compute_device_preference
+        )
+        self.selected_compute_device = dict(active_device or resolved_device)
+        self.active_compute_device = dict(self.selected_compute_device)
+        self.compute_device_selection_source = device_selection_source or resolved_source
+        self.restart_requested = False
+        self.compute_device_options: dict[str, dict[str, Any]] = {}
+        self.compute_device_var = None
+        self.compute_device_summary_var = None
+        self.remember_device_button = None
         self.log_directory = APP_DATA_DIR / "logs"
         self.log_path = self.log_directory / "invenlens-runtime.log"
         self.exit_requested = False
@@ -343,6 +374,7 @@ class InvenLensDesktopApp:
         self.root.resizable(False, False)
         self._configure_window()
         self._build_interface(ttk)
+        self._fit_window_to_content()
         self._refresh_model_availability(force=True)
         self._update_open_chat_button_state()
         self.root.protocol("WM_DELETE_WINDOW", self._confirm_exit)
@@ -360,6 +392,23 @@ class InvenLensDesktopApp:
         x = max(0, (screen_width - WINDOW_WIDTH) // 2)
         y = max(0, (screen_height - WINDOW_HEIGHT) // 2)
         self.root.geometry(f"{WINDOW_WIDTH}x{WINDOW_HEIGHT}+{x}+{y}")
+
+    def _fit_window_to_content(self) -> None:
+        """Expand the fixed-size control window when the device selector needs room."""
+        try:
+            self.root.update_idletasks()
+            requested_height = int(self.root.winfo_reqheight())
+            screen_height = int(self.root.winfo_screenheight())
+        except (self.tk.TclError, TypeError, ValueError):
+            return
+        if requested_height <= WINDOW_HEIGHT or screen_height <= WINDOW_HEIGHT + 48:
+            return
+        height = min(requested_height, screen_height - 48)
+        if height <= WINDOW_HEIGHT:
+            return
+        x = max(0, (self.root.winfo_screenwidth() - WINDOW_WIDTH) // 2)
+        y = max(0, (screen_height - height) // 2)
+        self.root.geometry(f"{WINDOW_WIDTH}x{height}+{x}+{y}")
 
     def _build_interface(self, ttk: Any) -> None:
         """Build the dark Tkinter control window and optional model downloader."""
@@ -454,6 +503,52 @@ class InvenLensDesktopApp:
             bordercolor=COLORS["border"], lightcolor=COLORS["accent"],
             darkcolor=COLORS["accent"], thickness=7,
         )
+        # The device selector uses an explicit dark style. ttk's default
+        # Combobox field and its native Listbox popdown otherwise remain light
+        # on some Windows themes even when the surrounding window is dark.
+        style.configure(
+            "Device.TCombobox",
+            fieldbackground=COLORS["panel_alt"],
+            background=COLORS["panel_alt"],
+            foreground=COLORS["text"],
+            arrowcolor=COLORS["muted"],
+            bordercolor=COLORS["border"],
+            lightcolor=COLORS["border"],
+            darkcolor=COLORS["border"],
+            selectbackground=COLORS["accent"],
+            selectforeground=COLORS["accent_text"],
+            insertcolor=COLORS["text"],
+            padding=(8, 6),
+        )
+        style.map(
+            "Device.TCombobox",
+            fieldbackground=[
+                (("readonly",), COLORS["panel_alt"]),
+                (("disabled",), COLORS["panel"]),
+            ],
+            foreground=[
+                (("readonly",), COLORS["text"]),
+                (("disabled",), COLORS["muted"]),
+            ],
+            background=[
+                (("active",), COLORS["panel"]),
+                (("readonly",), COLORS["panel_alt"]),
+            ],
+            arrowcolor=[
+                (("active",), COLORS["accent"]),
+                (("disabled",), COLORS["muted"]),
+            ],
+            bordercolor=[(("focus",), COLORS["accent"])],
+        )
+        # ttk.Combobox's dropdown is a classic Tk Listbox, not a ttk element;
+        # style it through the option database as well.
+        self.root.option_add("*Listbox.background", COLORS["panel_alt"])
+        self.root.option_add("*Listbox.foreground", COLORS["text"])
+        self.root.option_add("*Listbox.selectBackground", COLORS["accent"])
+        self.root.option_add("*Listbox.selectForeground", COLORS["accent_text"])
+        self.root.option_add("*Listbox.highlightBackground", COLORS["border"])
+        self.root.option_add("*Listbox.highlightColor", COLORS["accent"])
+        self.root.option_add("*Listbox.borderWidth", 0)
 
         outer = ttk.Frame(self.root, style="Window.TFrame", padding=(20, 16, 20, 14))
         outer.pack(fill="both", expand=True)
@@ -499,6 +594,44 @@ class InvenLensDesktopApp:
             textvariable=self.copy_feedback_var,
             style="ModelInfo.TLabel",
         ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(5, 0))
+
+        ttk.Separator(server_card, orient="horizontal").grid(
+            row=5, column=0, columnspan=2, sticky="ew", pady=(8, 7)
+        )
+        ttk.Label(server_card, text="COMPUTE DEVICE", style="Section.TLabel").grid(
+            row=6, column=0, columnspan=2, sticky="w", pady=(0, 4)
+        )
+        self.compute_device_var = self.tk.StringVar(value="")
+        self.compute_device_summary_var = self.tk.StringVar(value="")
+        self._populate_compute_device_options()
+        self.compute_device_combo = ttk.Combobox(
+            server_card,
+            textvariable=self.compute_device_var,
+            values=list(self.compute_device_options),
+            state="readonly",
+            width=49,
+            style="Device.TCombobox",
+        )
+        self.compute_device_combo.grid(row=7, column=0, sticky="ew", padx=(0, 8))
+        self.compute_device_combo.bind("<<ComboboxSelected>>", self._on_compute_device_selected)
+        self.compute_device_var.set(self._initial_compute_device_label)
+        self.remember_device_button = ttk.Button(
+            server_card,
+            text="Remember choice",
+            style="Small.TButton",
+            command=self.remember_compute_device,
+            width=16,
+        )
+        self.remember_device_button.grid(row=7, column=1, sticky="e")
+        ttk.Label(
+            server_card,
+            textvariable=self.compute_device_summary_var,
+            style="ModelInfo.TLabel",
+            wraplength=545,
+            justify="left",
+        ).grid(row=8, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        self._sync_compute_device_controls()
+
         self.detail_label = ttk.Label(
             server_card,
             text="The browser will stay closed until you select Open Chat.",
@@ -718,6 +851,232 @@ class InvenLensDesktopApp:
         self.unload_models_status_label.grid(
             row=1, column=0, columnspan=3, sticky="w", pady=(4, 0)
         )
+
+    def _populate_compute_device_options(self) -> None:
+        """Build readable Tkinter choices from the startup device inventory."""
+        devices = [
+            device for device in self.device_inventory.get("devices", [])
+            if (
+                isinstance(device, dict)
+                and isinstance(device.get("device_id"), str)
+                and device.get("backend") in {"cuda", "vulkan", "cpu"}
+            )
+        ]
+        recommended_id = self.device_inventory.get("recommended_device_id")
+        preferred_id = (
+            self.compute_device_preference.get("device_id")
+            if isinstance(self.compute_device_preference, dict) else None
+        )
+        # External/dedicated GPUs first, CPU-only second, integrated GPUs last.
+        priority_rank = {"discrete": 0, "other": 0, "cpu": 1, "integrated": 2}
+        devices.sort(key=lambda device: (
+            priority_rank.get(str(device.get("device_class") or "other"), 0),
+            device.get("device_id") != recommended_id,
+            device.get("device_id") != preferred_id,
+            -(device.get("free_memory_bytes") or 0),
+            -(device.get("total_memory_bytes") or 0),
+            str(device.get("backend") or ""),
+            device.get("backend_index") if device.get("backend_index") is not None else -1,
+            str(device.get("description") or device.get("name") or "").casefold(),
+        ))
+
+        for device in devices:
+            backend = str(device.get("backend") or "other").upper()
+            description = str(device.get("description") or device.get("name") or backend)
+            free = device.get("free_memory_gib")
+            total = device.get("total_memory_gib")
+            if backend == "CPU":
+                label = "CPU · no GPU offloading"
+            else:
+                device_class = str(device.get("device_class") or "other")
+                class_label = {
+                    "discrete": "discrete GPU",
+                    "integrated": "integrated GPU",
+                }.get(device_class)
+                label = f"{backend} · {description}"
+                if class_label:
+                    label += f" · {class_label}"
+                if isinstance(free, (int, float)) and isinstance(total, (int, float)):
+                    label += f" · {free:.2f}/{total:.2f} GiB free"
+                elif isinstance(free, (int, float)):
+                    label += f" · {free:.2f} GiB free"
+                index = device.get("backend_index")
+                if index is not None:
+                    label += f" · device {index}"
+            if device.get("device_id") == recommended_id:
+                label += " · recommended"
+            if label in self.compute_device_options:
+                label += f" · {device['device_id']}"
+            self.compute_device_options[label] = device
+
+        if not self.compute_device_options:
+            fallback = {
+                "device_id": "cpu", "backend": "cpu", "name": "CPU",
+                "description": "CPU execution (always available)",
+            }
+            self.compute_device_options["CPU · no GPU offloading"] = fallback
+
+        selected_label = next((
+            label for label, device in self.compute_device_options.items()
+            if device.get("device_id") == self.selected_compute_device.get("device_id")
+        ), next(iter(self.compute_device_options)))
+        self._initial_compute_device_label = selected_label
+
+    def _selected_compute_device_from_ui(self) -> dict[str, Any]:
+        """Return the inventory record selected in the readonly device list."""
+        label = self.compute_device_var.get() if self.compute_device_var is not None else ""
+        return self.compute_device_options.get(label, self.selected_compute_device)
+
+    def _on_compute_device_selected(self, _event: Any = None) -> None:
+        """Refresh the preference hint and save-button state after a choice."""
+        self._sync_compute_device_controls()
+
+    def _sync_compute_device_controls(self) -> None:
+        """Show whether the choice is active, remembered or needs a restart."""
+        if self.compute_device_var is None or self.compute_device_summary_var is None:
+            return
+        device = self._selected_compute_device_from_ui()
+        device_id = str(device.get("device_id") or "cpu")
+        backend = str(device.get("backend") or "cpu").upper()
+        name = str(device.get("description") or device.get("name") or backend)
+        active_id = str(
+            getattr(self, "active_compute_device", self.selected_compute_device).get("device_id")
+            or "cpu"
+        )
+        saved_id = (
+            self.compute_device_preference.get("device_id")
+            if isinstance(self.compute_device_preference, dict) else None
+        )
+        if device_id != active_id:
+            status = "New device selected · restart required to activate"
+        elif device_id == saved_id:
+            status = "Active · remembered preference"
+        elif self.compute_device_selection_source == "recommended":
+            status = "Active · recommended default"
+        else:
+            status = "Active · current selection"
+
+        available_ids = {
+            str(option.get("device_id")) for option in self.compute_device_options.values()
+        }
+        if saved_id and saved_id not in available_ids:
+            status += " · previously saved device is currently unavailable"
+        summary = f"{status}: {backend} · {name}."
+        self.compute_device_summary_var.set(summary)
+        if self.remember_device_button is not None:
+            if device_id != active_id:
+                self.remember_device_button.configure(text="Apply & restart")
+            else:
+                self.remember_device_button.configure(text="Remember choice")
+            can_save = device_id != saved_id and not self.exit_requested
+            self.remember_device_button.state(["!disabled"] if can_save else ["disabled"])
+
+    def _begin_shutdown(self, *, restart: bool = False) -> None:
+        """Stop the server and active work before exit or a confirmed restart."""
+        if self.exit_requested:
+            return
+        self.restart_requested = bool(restart)
+        self.exit_requested = True
+        self._cancel_model_downloads()
+        self.open_chat_button.state(["disabled"])
+        self.download_all_button.state(["disabled"])
+        self.exit_button.state(["disabled"])
+        for control in self.download_controls.values():
+            control["button"].state(["disabled"])
+        if restart:
+            self._set_status(
+                "Restarting InvenLens…",
+                COLORS["warning"],
+                "Stopping the local server and unloading models before activating the selected compute device.",
+            )
+        else:
+            self._set_status(
+                "Stopping and unloading models…",
+                COLORS["warning"],
+                "Please keep this window open until the server, native models and active downloads have stopped.",
+            )
+        # Uvicorn must finish ASGI lifespan startup before should_exit is set;
+        # otherwise some versions can return before FastAPI's model cleanup.
+        if self.server.started and not self._unload_models_active:
+            self.server.should_exit = True
+        self._schedule_tk_callback("_poll_server_after_id", 100, self._poll_server)
+
+    def remember_compute_device(self) -> None:
+        """Persist the chosen device and restart only when it differs from active."""
+        device = self._selected_compute_device_from_ui()
+        device_id = str(device.get("device_id") or "")
+        backend = str(device.get("backend") or "cpu").upper()
+        name = str(device.get("description") or device.get("name") or backend)
+        active_id = str(
+            getattr(self, "active_compute_device", self.selected_compute_device).get("device_id")
+            or "cpu"
+        )
+        requires_restart = device_id != active_id
+        if not device_id:
+            self.messagebox.showerror(
+                "Invalid compute device",
+                "The selected device has no valid identifier.",
+                parent=self.root,
+            )
+            return
+
+        if requires_restart:
+            confirmed = self.messagebox.askyesno(
+                "Apply compute device and restart?",
+                (
+                    f"Switch InvenLens to {name} ({backend})?\n\n"
+                    "The application must restart because llama.cpp cannot change its active backend device dynamically. "
+                    "The local server will stop and loaded models will be unloaded before restarting."
+                    + ("\n\nActive model downloads will be cancelled." if self._download_active else "")
+                ),
+                parent=self.root,
+            )
+        else:
+            confirmed = self.messagebox.askyesno(
+                "Remember compute device?",
+                (
+                    f"Remember {name} ({backend}) as your preferred compute device?\n\n"
+                    "This device is already active, so no restart is required."
+                ),
+                parent=self.root,
+            )
+        if not confirmed:
+            return
+        try:
+            path = save_preferred_device(self.settings_directory, device)
+        except (OSError, ValueError) as exc:
+            logging.getLogger("invenlens.desktop").exception(
+                "Could not save the preferred compute device."
+            )
+            self.messagebox.showerror(
+                "Could not save compute device",
+                f"{type(exc).__name__}: {exc}",
+                parent=self.root,
+            )
+            return
+
+        self.compute_device_preference = {
+            "device_id": device_id,
+            "backend": backend.casefold(),
+            "name": name,
+        }
+        if not requires_restart:
+            self.selected_compute_device = dict(device)
+            self.compute_device_selection_source = "remembered"
+            self._sync_compute_device_controls()
+            self._set_status(
+                "Compute-device preference saved.",
+                COLORS["success"],
+                f"Preferred device: {name}. Saved in {path}.",
+            )
+            return
+
+        logging.getLogger("invenlens.desktop").info(
+            "Confirmed compute-device change to %s (%s); restarting application.",
+            name,
+            backend,
+        )
+        self._begin_shutdown(restart=True)
 
     def _refresh_model_availability(self, *, force: bool = False) -> None:
         """Refresh default and remembered user-selected model locations."""
@@ -1485,23 +1844,175 @@ class InvenLensDesktopApp:
         if not confirmed:
             return
 
-        self.exit_requested = True
-        self._cancel_model_downloads()
-        self.open_chat_button.state(["disabled"])
-        self.download_all_button.state(["disabled"])
-        self.exit_button.state(["disabled"])
-        for control in self.download_controls.values():
-            control["button"].state(["disabled"])
-        self._set_status(
-            "Stopping and unloading models…",
-            COLORS["warning"],
-            "Please keep this window open until the server, native models and active downloads have stopped.",
+        self._begin_shutdown(restart=False)
+
+
+def _write_device_probe_output(output_path: Path) -> int:
+    """Run the isolated hardware probe and atomically write its JSON result."""
+    from backend.model.device_detection import (
+        cpu_fallback_inventory,
+        detect_compute_devices,
+    )
+
+    try:
+        inventory = detect_compute_devices()
+    except Exception as exc:
+        logging.getLogger("invenlens.device_probe").exception(
+            "Compute-device detection failed; retaining CPU fallback."
         )
-        # Uvicorn must finish ASGI lifespan startup before should_exit is set;
-        # otherwise some versions can return before FastAPI's model cleanup.
-        if self.server.started and not self._unload_models_active:
-            self.server.should_exit = True
-        self._schedule_tk_callback("_poll_server_after_id", 100, self._poll_server)
+        inventory = cpu_fallback_inventory(str(exc))
+
+    output_path = output_path.expanduser().resolve()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = output_path.with_name(f"{output_path.name}.{os.getpid()}.tmp")
+    try:
+        temporary_path.write_text(
+            json.dumps(inventory, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        temporary_path.replace(output_path)
+        return 0
+    except OSError:
+        logging.getLogger("invenlens.device_probe").exception(
+            "Could not write compute-device probe result: %s", output_path
+        )
+        temporary_path.unlink(missing_ok=True)
+        return 2
+
+
+def _run_startup_device_probe(runtime_temp_dir: Path) -> dict[str, Any]:
+    """Detect compute devices in a child process before llama.cpp is imported."""
+    from backend.model.device_detection import cpu_fallback_inventory
+
+    output_path = runtime_temp_dir / "startup-compute-devices.json"
+    if getattr(sys, "frozen", False):
+        command = [sys.executable]
+    else:
+        command = [sys.executable, str(Path(__file__).resolve())]
+    command.extend(("--device-probe-output", str(output_path)))
+
+    # The precheck must see all installed devices, not inherit a future user
+    # selection mask from the parent application or shell environment.
+    environment = os.environ.copy()
+    for variable in (
+        "CUDA_VISIBLE_DEVICES",
+        "GGML_VK_VISIBLE_DEVICES",
+        "INVENLENS_COMPUTE_DEVICE_BACKEND",
+        "INVENLENS_COMPUTE_DEVICE_ID",
+        "INVENLENS_COMPUTE_DEVICE_INDEX",
+        "INVENLENS_COMPUTE_DEVICE_FREE_MEMORY_MIB",
+        "INVENLENS_COMPUTE_DEVICE_TOTAL_MEMORY_MIB",
+        "INVENLENS_COMPUTE_DEVICE_USE_SYSTEM_RAM_BUDGET",
+        "INVENLENS_FORCE_KNOWLEDGE_CPU",
+        "INVENLENS_FORCE_KNOWLEDGE_GPU",
+    ):
+        environment.pop(variable, None)
+    try:
+        completed = subprocess.run(
+            command,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=environment,
+            timeout=DEVICE_PROBE_TIMEOUT_SECONDS,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if completed.returncode != 0:
+            return cpu_fallback_inventory(
+                f"Device probe process exited with code {completed.returncode}."
+            )
+        inventory = json.loads(output_path.read_text(encoding="utf-8"))
+        if not isinstance(inventory, dict) or not isinstance(inventory.get("devices"), list):
+            raise ValueError("Device probe returned an invalid inventory.")
+        return inventory
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError) as exc:
+        return cpu_fallback_inventory(f"Device probe unavailable: {exc}")
+    finally:
+        output_path.unlink(missing_ok=True)
+
+
+def _log_startup_device_inventory(inventory: dict[str, Any]) -> None:
+    """Write a compact device inventory to the normal per-user runtime log."""
+    installed = inventory.get("installed_backends") or {}
+    backend_names = [name.upper() for name in ("cuda", "vulkan") if installed.get(name)]
+    print("llama.cpp backend detection:", ", ".join(backend_names) if backend_names else "CPU only")
+    for device in inventory.get("devices", []):
+        if not isinstance(device, dict):
+            continue
+        free = device.get("free_memory_gib")
+        total = device.get("total_memory_gib")
+        memory = (
+            f"{free:.2f}/{total:.2f} GiB free/total"
+            if isinstance(free, (int, float)) and isinstance(total, (int, float))
+            else "memory information unavailable"
+        )
+        print(
+            "  Device:",
+            device.get("device_id", "unknown"),
+            "|",
+            device.get("description") or device.get("name") or "Unknown device",
+            "|",
+            memory,
+        )
+    recommended = inventory.get("recommended_device") or {}
+    print("Recommended compute device:", recommended.get("device_id", "cpu"))
+    for error in inventory.get("errors", []):
+        print("Device detection detail:", error)
+
+
+def _wait_for_parent_exit(parent_pid: int) -> None:
+    """Wait until the previous application process exits and releases native memory."""
+    if parent_pid <= 0 or parent_pid == os.getpid():
+        raise ValueError("A valid previous-process ID is required for restart waiting.")
+    while _pid_is_running(parent_pid):
+        time.sleep(0.1)
+
+
+def _restart_command(
+    host: str, port: int, *, parent_pid: int | None = None,
+) -> list[str]:
+    """Return the source/frozen launch command, optionally waiting for its parent."""
+    if getattr(sys, "frozen", False):
+        command = [sys.executable]
+    else:
+        command = [sys.executable, str(Path(__file__).resolve())]
+    command.extend(("--host", host, "--port", str(port)))
+    if parent_pid is not None:
+        command.extend(("--wait-for-parent", str(int(parent_pid))))
+    return command
+
+
+def _launch_restarted_application(host: str, port: int) -> None:
+    """Launch a replacement which waits for this process to release native resources."""
+    command = _restart_command(host, port, parent_pid=os.getpid())
+    flags = 0
+    if os.name == "nt":
+        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
+            subprocess, "DETACHED_PROCESS", 0
+        )
+    working_directory = (
+        Path(sys.executable).resolve().parent
+        if getattr(sys, "frozen", False)
+        else Path(__file__).resolve().parent
+    )
+    restart_environment = os.environ.copy()
+    # The current process removes its private TEMP/TMP directory before it
+    # launches the replacement process. Do not pass those now-stale paths on.
+    for variable in ("TEMP", "TMP"):
+        temporary_value = restart_environment.get(variable)
+        if temporary_value and not Path(temporary_value).is_dir():
+            restart_environment.pop(variable, None)
+    subprocess.Popen(
+        command,
+        cwd=str(working_directory),
+        env=restart_environment,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        creationflags=flags,
+    )
 
 
 def main() -> None:
@@ -1509,7 +2020,30 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run the local InvenLens application.")
     parser.add_argument("--host", default=HOST, help=f"Bind address (default: {HOST})")
     parser.add_argument("--port", type=int, default=PORT, help=f"Port (default: {PORT})")
+    parser.add_argument(
+        "--device-probe-output",
+        metavar="PATH",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--wait-for-parent",
+        type=int,
+        metavar="PID",
+        help=argparse.SUPPRESS,
+    )
     args = parser.parse_args()
+
+    # The replacement process must not initialize any backend or model until
+    # the previous process has fully exited and Windows has reclaimed its GPU
+    # allocations and CPU address space.
+    if args.wait_for_parent is not None:
+        _wait_for_parent_exit(args.wait_for_parent)
+
+    # This private subcommand runs only in the short-lived probe process. It
+    # must return before creating the Tkinter window or starting the API server.
+    if args.device_probe_output:
+        return_code = _write_device_probe_output(Path(args.device_probe_output))
+        raise SystemExit(return_code)
 
     ensure_user_data_layout()
     runtime_temp_dir = configure_runtime_temp_directory()
@@ -1523,9 +2057,37 @@ def main() -> None:
     print(f"Runtime temporary files: {runtime_temp_dir}")
     print("The browser will open only after Open Chat is clicked in the control window.")
 
+    restart_requested = False
+    os.environ["INVENLENS_MODEL_CLEANUP_COMPLETE"] = "pending"
     try:
-        desktop_app = InvenLensDesktopApp(host=args.host, port=args.port)
+        # Detect hardware in a child process, then restore the remembered or
+        # recommended choice and apply masks before constructing/starting Uvicorn.
+        device_inventory = _run_startup_device_probe(runtime_temp_dir)
+        preference = load_preferred_device(APP_DATA_DIR / "settings")
+        selected_device, selection_source = resolve_startup_device(
+            device_inventory, preference
+        )
+        activation = apply_device_environment(selected_device)
+        _log_startup_device_inventory(device_inventory)
+        print(
+            "Active compute device:",
+            selected_device.get("device_id", "cpu"),
+            "(selection source:", selection_source + ")",
+        )
+        print(
+            "Backend visibility:",
+            f"CUDA_VISIBLE_DEVICES={activation['CUDA_VISIBLE_DEVICES']!r}",
+            f"GGML_VK_VISIBLE_DEVICES={activation['GGML_VK_VISIBLE_DEVICES']!r}",
+        )
+        desktop_app = InvenLensDesktopApp(
+            host=args.host,
+            port=args.port,
+            device_inventory=device_inventory,
+            active_device=selected_device,
+            device_selection_source=selection_source,
+        )
         desktop_app.start()
+        restart_requested = desktop_app.restart_requested
     except Exception:
         logging.getLogger("invenlens.desktop").exception(
             "InvenLens desktop controller failed to start."
@@ -1534,6 +2096,24 @@ def main() -> None:
     finally:
         cleanup_runtime_temp_directory(runtime_temp_dir)
 
+    if restart_requested:
+        cleanup_status = os.environ.get("INVENLENS_MODEL_CLEANUP_COMPLETE", "pending")
+        if cleanup_status != "1":
+            logging.getLogger("invenlens.desktop").warning(
+                "Native model cleanup could not be fully verified before restart "
+                "(status=%s). The replacement will wait for this process to exit "
+                "before initializing any model backend.",
+                cleanup_status,
+            )
+        try:
+            _launch_restarted_application(args.host, args.port)
+        except OSError:
+            logging.getLogger("invenlens.desktop").exception(
+                "Could not restart InvenLens after the compute-device change."
+            )
+
 
 if __name__ == "__main__":
+    # Required by PyInstaller on Windows before ProcessPoolExecutor workers spawn.
+    multiprocessing.freeze_support()
     main()

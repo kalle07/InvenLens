@@ -340,7 +340,7 @@
   .knowledge-embedder-registry-row { grid-template-columns: minmax(0, 1fr); }
 }
 
-/* Duplicate-source import decision dialog. */
+/* Shared Knowledge duplicate-file decision dialog. */
 .knowledge-duplicate-import-dialog {
   width: min(760px, calc(100vw - 32px));
   max-width: 760px;

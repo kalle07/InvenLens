@@ -433,8 +433,7 @@ async function consumeGenerationStream(
           updateMessageThinking(assistantMessage, assistantMessage.thinkingText, false);
         } else if (event.type === 'delta') {
           responseText += event.text;
-          assistantMessage.text = responseText;
-          updateMessage(assistantMessage, false);
+          appendMessageDelta(assistantMessage, event.text);
         } else if (event.type === 'done' || event.type === 'stopped') {
           terminalEventReceived = true;
           assistantMessage.text = responseText;

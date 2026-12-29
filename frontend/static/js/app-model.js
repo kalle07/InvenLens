@@ -186,28 +186,39 @@ function populateModelSetup(modelInfo, {showPanel = true} = {}) {
     JSON.stringify(modelInfo.metadata_summary || {}, null, 2);
 
   const firstGuess = modelInfo.file_size_gpu_guess || {};
+  const usesSystemRam = firstGuess.memory_budget_kind === 'system_ram';
+  updateModelMemoryBudgetLabels(usesSystemRam ? 'system_ram' : 'vram');
+  const measuredBudgetLine = usesSystemRam
+    ? (firstGuess.detected_available_ram_mib !== null && firstGuess.detected_available_ram_mib !== undefined
+      ? `Available RAM at inspection: ${(Number(firstGuess.detected_available_ram_mib) / 1024).toFixed(2)} GiB (psutil); estimate budget: ${firstGuess.assumed_system_ram_gib} GiB`
+      : `RAM fallback budget: ${firstGuess.assumed_system_ram_gib ?? firstGuess.assumed_memory_budget_gib ?? 8} GiB`)
+    : (firstGuess.vram_budget_source === 'live_free_vram'
+      ? `Free VRAM at inspection: ${(Number(firstGuess.detected_free_vram_mib) / 1024).toFixed(2)} GiB across ${firstGuess.vram_probe_gpu_count || 'detected'} GPU(s) (${(firstGuess.vram_probe_sources || []).join(' + ')}); estimate budget: ${firstGuess.assumed_vram_gib} GiB`
+      : `VRAM fallback budget: ${firstGuess.assumed_vram_gib ?? 16} GiB`);
   const guessText = [
     `GGUF file: ${modelInfo.model_file_size || 'unknown'}`,
     `Initial N_CTX (min(16K, GGUF n_ctx_train)): ${Number(firstGuess.context_tokens).toLocaleString()} tokens`,
     `Estimated KV cache: ${firstGuess.estimated_kv_cache_mib !== null && firstGuess.estimated_kv_cache_mib !== undefined ? `${Number(firstGuess.estimated_kv_cache_mib).toLocaleString()} MiB` : 'metadata incomplete; conservative 1 GiB allowance used'}`,
     `Runtime buffer: ${Number(firstGuess.runtime_buffer_mib ?? 1536).toLocaleString()} MiB`,
     `Estimated total requirement: ${firstGuess.estimated_total_requirement_mib !== undefined ? `${Number(firstGuess.estimated_total_requirement_mib).toLocaleString()} MiB` : 'unknown'}`,
-    `Safety reserve: ${Number(firstGuess.safety_margin_mib ?? 512).toLocaleString()} MiB`,
-    firstGuess.vram_budget_source === 'live_free_vram'
-      ? `Free VRAM at inspection: ${(Number(firstGuess.detected_free_vram_mib) / 1024).toFixed(2)} GiB across ${firstGuess.vram_probe_gpu_count || 'detected'} GPU(s) (${(firstGuess.vram_probe_sources || []).join(' + ')}); estimate budget: ${firstGuess.assumed_vram_gib} GiB`
-      : `VRAM fallback budget: ${firstGuess.assumed_vram_gib ?? 16} GiB`,
-    `First GPU-layer setting: ${firstGuess.suggested_n_gpu_layers ?? 'unknown'}`,
+    `Safety reserve: ${Number(firstGuess.safety_margin_mib ?? (usesSystemRam ? 2048 : 512)).toLocaleString()} MiB`,
+    measuredBudgetLine,
+    `First GPU-layer setting: ${firstGuess.suggested_n_gpu_layers ?? 'unknown'}${usesSystemRam ? ' (model weights on CPU)' : ''}`,
     ...(modelInfo.is_moe ? [
-      `All MoE experts fit estimate: ${firstGuess.all_file_weights_may_fit ? 'yes — keep all experts on GPU' : 'no — partial CPU expert offload suggested'}`,
-      'CPU_MOE force-all mode: OFF',
-      `First N_CPU_MOE setting: ${firstGuess.suggested_n_cpu_moe ?? 0}${firstGuess.moe_layer_count ? ` / ${firstGuess.moe_layer_count} MoE layers` : ''}`
+      `All model weights fit estimate: ${firstGuess.all_file_weights_may_fit ? 'yes' : 'no'}`,
+      ...(usesSystemRam ? [] : [
+        'CPU_MOE force-all mode: OFF',
+        `First N_CPU_MOE setting: ${firstGuess.suggested_n_cpu_moe ?? 0}${firstGuess.moe_layer_count ? ` / ${firstGuess.moe_layer_count} MoE layers` : ''}`
+      ])
     ] : []),
     firstGuess.note || 'File-size/context estimate unavailable.'
   ].join('\n');
   document.getElementById('setup-file-size-estimate-text').textContent = guessText;
 
   const defaults = modelInfo.defaults || {};
-  document.getElementById('setting-vram-gib').value = defaults.gpu_vram_gib ?? 16;
+  document.getElementById('setting-vram-gib').value = usesSystemRam
+    ? (defaults.memory_budget_gib ?? firstGuess.assumed_system_ram_gib ?? 8)
+    : (defaults.gpu_vram_gib ?? 16);
   document.getElementById('setting-n-ctx').value = String(defaults.n_ctx);
   document.getElementById('setting-n-gpu-layers').value = defaults.n_gpu_layers ?? -1;
   document.getElementById('setting-type-k').value = defaults.type_k || 'q8_0';
@@ -298,6 +309,37 @@ function normalizeModelPath(value) {
 }
 
 /**
+ * Updates the model setup labels for a VRAM or system-RAM placement budget.
+ *
+ * @param {string} memoryBudgetKind - Either "vram" or "system_ram".
+ * @returns {void} No value.
+ */
+function updateModelMemoryBudgetLabels(memoryBudgetKind) {
+  const usesRam = memoryBudgetKind === 'system_ram';
+  const memoryName = usesRam ? 'RAM' : 'VRAM';
+  const title = document.getElementById('setup-file-size-estimate-title');
+  const budgetLabel = document.getElementById('setting-memory-budget-label');
+  const assumption = document.getElementById('setup-file-size-estimate-assumption');
+  const placementAssumption = document.getElementById('setup-placement-assumption');
+  const groupTitle = document.querySelector('#advanced-settings-details .advanced-settings-content .settings-group h3');
+  if (title) title.textContent = `First-load ${memoryName} estimate`;
+  if (budgetLabel) budgetLabel.textContent = `Available ${memoryName} (GiB)`;
+  if (assumption) {
+    assumption.textContent = usesRam
+      ? 'CPU placement estimate uses currently available system RAM from psutil, with a 2 GiB safety reserve. Actual llama.cpp allocations replace this estimate after the first load.'
+      : 'Very rough starting VRAM estimate only. Actual llama.cpp allocations replace this estimate after the first load.';
+  }
+  if (placementAssumption) {
+    placementAssumption.textContent = usesRam
+      ? 'Initial planning uses currently available system RAM. Model weights stay on the CPU; Intel UHD may still be used for optional KQV offload.'
+      : 'Initial planning uses currently free VRAM from the selected device when available; otherwise it falls back to a 16 GiB estimate. The budget remains editable.';
+  }
+  if (groupTitle) {
+    groupTitle.textContent = usesRam ? 'Memory budget and context' : 'GPU and context';
+  }
+}
+
+/**
  * Applies runtime settings to panel.
  *
  * @param {Object} settings - Settings object for the operation.
@@ -305,7 +347,13 @@ function normalizeModelPath(value) {
  */
 function applyRuntimeSettingsToPanel(settings) {
   if (!settings) return;
-  document.getElementById('setting-vram-gib').value = settings.gpu_vram_gib ?? 16;
+  updateModelMemoryBudgetLabels(
+    selectedModelInfo?.file_size_gpu_guess?.memory_budget_kind === 'system_ram' ? 'system_ram' : 'vram'
+  );
+  const usesSystemRam = selectedModelInfo?.file_size_gpu_guess?.memory_budget_kind === 'system_ram';
+  document.getElementById('setting-vram-gib').value = usesSystemRam
+    ? (settings.memory_budget_gib ?? selectedModelInfo?.defaults?.memory_budget_gib ?? 8)
+    : (settings.gpu_vram_gib ?? selectedModelInfo?.defaults?.gpu_vram_gib ?? 16);
   document.getElementById('setting-n-ctx').value = settings.n_ctx === undefined || settings.n_ctx === null ? '' : String(settings.n_ctx);
   document.getElementById('setting-n-gpu-layers').value = settings.n_gpu_layers ?? -1;
   document.getElementById('setting-type-k').value = settings.type_k || 'q8_0';
@@ -409,13 +457,17 @@ function renderModelLoadReport(report) {
   if (recommendationAvailable && suggested) {
     const recommendationDetails = report.recommendation_details || {};
     const feedback = report.optimization_feedback || {};
+    const placementMemoryName = selectedModelInfo?.file_size_gpu_guess?.memory_budget_kind === 'system_ram' ? 'RAM' : 'VRAM';
     const contextLabel = report.recommendation_status === 'max_context_estimate'
-      ? ' (estimated VRAM-safe value within n_ctx_train)'
+      ? ` (estimated ${placementMemoryName}-safe value within n_ctx_train)`
       : report.recommendation_status === 'reduce_context'
-          ? ' (reduced within GGUF n_ctx_train for VRAM headroom)'
+          ? ` (reduced within GGUF n_ctx_train for ${placementMemoryName} headroom)`
           : ' (unchanged)';
+    const usesSystemRam = selectedModelInfo?.file_size_gpu_guess?.memory_budget_kind === 'system_ram';
+    const suggestionBudgetName = usesSystemRam ? 'RAM' : 'VRAM';
+    const suggestionBudget = usesSystemRam ? suggested.memory_budget_gib : suggested.gpu_vram_gib;
     const suggestedLines = [
-      `Available VRAM: ${suggested.gpu_vram_gib ?? 'unchanged'} GiB`,
+      `Available ${suggestionBudgetName}: ${suggestionBudget ?? 'unchanged'} GiB`,
       `N_CTX: ${suggested.n_ctx ?? 'unchanged'}${contextLabel}`,
       `N_GPU_LAYERS: ${suggested.n_gpu_layers ?? 'unchanged'}`,
       `TYPE_K / TYPE_V: ${suggested.type_k ?? '?'} / ${suggested.type_v ?? '?'}`,
@@ -483,7 +535,11 @@ function applyRecommendedSettings() {
 
   // Suggestions only prefill fields the optimizer actually calculated.
   // Missing values leave the user's current manual selections untouched.
-  setRecommendedValue('setting-vram-gib', 'gpu_vram_gib');
+  setRecommendedValue(
+    'setting-vram-gib',
+    selectedModelInfo?.file_size_gpu_guess?.memory_budget_kind === 'system_ram'
+      ? 'memory_budget_gib' : 'gpu_vram_gib'
+  );
   setRecommendedValue('setting-n-ctx', 'n_ctx');
   setRecommendedValue('setting-n-gpu-layers', 'n_gpu_layers');
   setRecommendedValue('setting-type-k', 'type_k');
@@ -540,8 +596,16 @@ function collectModelSettings() {
   const isMoeModel = Boolean(selectedModelInfo?.is_moe);
   const cpuMoe = Boolean(cpuMoeToggle.checked && isMoeModel);
   const useMtp = Boolean(mtpToggle.checked);
+  const usesSystemRam = selectedModelInfo?.file_size_gpu_guess?.memory_budget_kind === 'system_ram';
+  const selectedMemoryBudget = readNumber(
+    'setting-vram-gib', usesSystemRam ? 'Available RAM' : 'Available VRAM',
+    {min: 0.01, max: 128}
+  );
   return {
-    gpu_vram_gib: readNumber('setting-vram-gib', 'Available VRAM', {min: 0.01, max: 128}),
+    gpu_vram_gib: usesSystemRam
+      ? Number(selectedModelInfo?.defaults?.gpu_vram_gib ?? 16)
+      : selectedMemoryBudget,
+    memory_budget_gib: usesSystemRam ? selectedMemoryBudget : null,
     n_ctx: readNumber('setting-n-ctx', 'Context size', {integer: true, min: 256, max: Number(selectedModelInfo?.training_context_length)}),
     n_gpu_layers: readNumber('setting-n-gpu-layers', 'GPU layers', {integer: true, min: -1, max: 4096}),
     type_k: document.getElementById('setting-type-k').value,

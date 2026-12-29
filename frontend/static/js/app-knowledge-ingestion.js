@@ -503,84 +503,75 @@ async function scanKnowledgePaths(paths, {selectNew = false} = {}) {
 }
 
 /**
- * Ask how to resolve duplicate source SHA-256 groups discovered by an import.
- * The same source document can still be placed in several topics separately;
- * this prompt only applies when physically importing bytes again.
+ * Present one consistent decision dialog for every Knowledge duplicate type.
+ * Detection and commit endpoints remain stage-specific, but all user choices use
+ * the same accessible modal and the same action vocabulary: reuse, copy, overwrite.
  *
- * @param {Object} staged - Response from the staged import endpoint.
- * @returns {Promise<Object|null>} SHA-to-policy decisions, or null when cancelled.
+ * @param {Object} config - Dialog copy and duplicate groups.
+ * @returns {Promise<Object|null>} Key-to-action map, or null when cancelled.
  */
-function promptKnowledgeImportDuplicates(staged) {
-  const groups = Array.isArray(staged?.duplicates) ? staged.duplicates : [];
+function promptKnowledgeDuplicateDecisions(config) {
+  const groups = Array.isArray(config?.groups) ? config.groups : [];
   if (!groups.length) return Promise.resolve({});
-
-  let dialog = document.getElementById('knowledge-duplicate-import-dialog');
-  if (!dialog) {
-    dialog = document.createElement('dialog');
-    dialog.id = 'knowledge-duplicate-import-dialog';
-    dialog.className = 'knowledge-duplicate-import-dialog';
-    document.body.append(dialog);
-  }
+  const dialog = document.getElementById('knowledge-duplicate-import-dialog');
+  if (!dialog) throw new Error('The shared duplicate decision dialog is missing from the page.');
   const safe = value => escapeHtml(String(value ?? ''));
+  const firstOptions = Array.isArray(groups[0].options) ? groups[0].options : [];
+  const commonOptions = firstOptions.filter(option => groups.every(group =>
+    (group.options || []).some(candidate => candidate.value === option.value)
+  ));
+  const showGlobalChoice = groups.length > 1 && commonOptions.length > 0;
+
+  dialog.setAttribute('aria-label', config.title || 'Duplicate file decisions');
   dialog.innerHTML = `
     <form method="dialog" class="knowledge-duplicate-import-modal">
       <header class="knowledge-modal-header">
         <div>
-          <div class="settings-eyebrow">SOURCE IDENTITY · SHA-256</div>
-          <h2>Identical files found</h2>
-          <p>Choose whether each repeated source should reuse/overwrite an existing import or become a separate physical copy.</p>
+          <div class="settings-eyebrow">KNOWLEDGE · DUPLICATE FILES</div>
+          <h2>${safe(config.title || 'Duplicate files detected')}</h2>
+          <p>${safe(config.description || 'Choose how InvenLens should handle each duplicate.')}</p>
         </div>
-        <button class="icon-button" type="button" data-duplicate-cancel aria-label="Cancel import">×</button>
+        <button class="icon-button" type="button" data-duplicate-cancel aria-label="Cancel">×</button>
       </header>
-      <label class="knowledge-duplicate-global">
-        Apply one choice to all duplicate groups
-        <select id="knowledge-duplicate-global-choice">
-          <option value="individual">Choose individually</option>
-          <option value="overwrite">Overwrite / reuse all</option>
-          <option value="copy">Create copies for all</option>
-        </select>
-      </label>
+      ${showGlobalChoice ? `
+        <label class="knowledge-duplicate-global">
+          Apply one available choice to all duplicate groups
+          <select id="knowledge-duplicate-global-choice">
+            <option value="">Choose individually</option>
+            ${commonOptions.map(option => `<option value="${safe(option.value)}">${safe(option.label)}</option>`).join('')}
+          </select>
+        </label>` : ''}
       <div class="knowledge-duplicate-groups">
-        ${groups.map((group, index) => {
-          const incoming = (group.incoming || []).map(item => item.name).join(', ');
-          const existing = (group.existing || []).map(item => item.path || item.name).join('\n');
-          const fileLabel = incoming || `Duplicate group ${index + 1}`;
-          return `<section class="knowledge-duplicate-group">
-            <div class="knowledge-duplicate-group-title">${safe(fileLabel)}</div>
-            <div class="knowledge-duplicate-group-meta">SHA-256: <code>${safe(group.sha256)}</code></div>
-            <div class="knowledge-duplicate-group-existing">${group.existing?.length
-              ? `Already stored at: ${safe(existing)}`
-              : 'Identical content appears more than once in this selection.'}</div>
-            <label>Decision
-              <select data-duplicate-sha="${safe(group.sha256)}">
-                <option value="" selected disabled>Choose overwrite or create a copy</option>
-                <option value="overwrite">Overwrite / reuse existing file (do not create another copy)</option>
-                <option value="copy">Create a separate physical copy</option>
+        ${groups.map(group => `
+          <section class="knowledge-duplicate-group">
+            <div class="knowledge-duplicate-group-title">${safe(group.file_name || group.title || 'Duplicate file')}</div>
+            ${group.details ? `<div class="knowledge-duplicate-group-existing">${safe(group.details)}</div>` : ''}
+            ${group.note ? `<div class="knowledge-duplicate-group-meta">${safe(group.note)}</div>` : ''}
+            <label>Action
+              <select data-duplicate-key="${safe(group.key)}">
+                <option value="" selected disabled>Choose an action</option>
+                ${(group.options || []).map(option => `<option value="${safe(option.value)}">${safe(option.label)}</option>`).join('')}
               </select>
             </label>
-          </section>`;
-        }).join('')}
+          </section>`).join('')}
       </div>
       <footer class="knowledge-duplicate-actions">
-        <button type="button" class="secondary-button" data-duplicate-cancel>Cancel import</button>
-        <button type="button" class="primary-button" data-duplicate-continue>Continue</button>
+        <button type="button" class="secondary-button" data-duplicate-cancel>${safe(config.cancelLabel || 'Cancel')}</button>
+        <button type="button" class="primary-button" data-duplicate-continue disabled>${safe(config.continueLabel || 'Continue')}</button>
       </footer>
     </form>`;
 
-  const globalChoice = dialog.querySelector('#knowledge-duplicate-global-choice');
+  const selects = [...dialog.querySelectorAll('[data-duplicate-key]')];
   const continueButton = dialog.querySelector('[data-duplicate-continue]');
-  const duplicateSelects = [...dialog.querySelectorAll('[data-duplicate-sha]')];
   const updateContinueState = () => {
-    if (continueButton) continueButton.disabled = duplicateSelects.some(select => !select.value);
+    if (continueButton) continueButton.disabled = selects.some(select => !select.value);
   };
-  duplicateSelects.forEach(select => select.addEventListener('change', updateContinueState));
-  updateContinueState();
-  globalChoice?.addEventListener('change', () => {
-    if (['overwrite', 'copy'].includes(globalChoice.value)) {
-      duplicateSelects.forEach(select => { select.value = globalChoice.value; });
-    } else {
-      duplicateSelects.forEach(select => { select.value = ''; });
-    }
+  selects.forEach(select => select.addEventListener('change', updateContinueState));
+  dialog.querySelector('#knowledge-duplicate-global-choice')?.addEventListener('change', event => {
+    const action = event.currentTarget.value;
+    selects.forEach(select => {
+      select.value = action && [...select.options].some(option => option.value === action) ? action : '';
+    });
     updateContinueState();
   });
 
@@ -595,12 +586,10 @@ function promptKnowledgeImportDuplicates(staged) {
     dialog.querySelectorAll('[data-duplicate-cancel]').forEach(button => {
       button.addEventListener('click', () => finish(null), {once: true});
     });
-    dialog.querySelector('[data-duplicate-continue]')?.addEventListener('click', () => {
-      const choices = {};
-      dialog.querySelectorAll('[data-duplicate-sha]').forEach(select => {
-        choices[select.dataset.duplicateSha] = select.value;
-      });
-      finish(choices);
+    continueButton?.addEventListener('click', () => {
+      const decisions = {};
+      selects.forEach(select => { decisions[select.dataset.duplicateKey] = select.value; });
+      finish(decisions);
     }, {once: true});
     dialog.addEventListener('cancel', event => {
       event.preventDefault();
@@ -608,6 +597,68 @@ function promptKnowledgeImportDuplicates(staged) {
     }, {once: true});
     dialog.addEventListener('close', () => finish(null), {once: true});
     dialog.showModal();
+  });
+}
+
+/**
+ * Suggest the first visible numbered filename for a duplicate copy.
+ *
+ * @param {string} filename - Source basename.
+ * @returns {string} Example copy filename.
+ */
+function knowledgeNumberedCopyExample(filename) {
+  const name = String(filename || 'document');
+  const dot = name.lastIndexOf('.');
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const extension = dot > 0 ? name.slice(dot) : '';
+  const match = stem.match(/^(.*)\((\d+)\)$/);
+  return `${match ? match[1] : stem}(${match ? Number(match[2]) + 1 : 1})${extension}`;
+}
+
+/**
+ * Build the shared decision view for content-identical files staged for import.
+ *
+ * @param {Object} staged - Response from the staged import endpoint.
+ * @returns {Promise<Object|null>} SHA-to-action decisions, or null when cancelled.
+ */
+function promptKnowledgeImportDuplicates(staged) {
+  const duplicateGroups = Array.isArray(staged?.duplicates) ? staged.duplicates : [];
+  const groups = duplicateGroups.map((group, index) => {
+    const incoming = Array.isArray(group.incoming) ? group.incoming : [];
+    const existing = Array.isArray(group.existing) ? group.existing : [];
+    const incomingNames = incoming.map(item => String(item.name || '')).filter(Boolean);
+    const existingNames = existing.map(item => String(item.name || '')).filter(Boolean);
+    const sameName = incomingNames.some(name => existingNames.some(existingName =>
+      existingName.toLocaleLowerCase() === name.toLocaleLowerCase()
+    ));
+    const primaryName = incomingNames[0] || existingNames[0] || `Duplicate group ${index + 1}`;
+    const existingSummary = existingNames.length
+      ? `Already imported as: ${existingNames.join(', ')}`
+      : 'The identical content appears more than once in this import batch.';
+    const hint = sameName
+      ? 'The incoming file has the same name and identical content as an imported source.'
+      : existing.length
+        ? 'The identical content is already imported under a different filename.'
+        : 'You can keep one physical source for these identical files or create separate copies.';
+    const options = [{
+      value: 'reuse',
+      label: existing.length
+        ? (sameName ? 'Use existing file (identical content)' : 'Reuse existing content (keep its current filename)')
+        : 'Keep one source for identical files in this batch',
+    }, {
+      value: 'copy',
+      label: `Create a numbered copy (e.g. ${knowledgeNumberedCopyExample(primaryName)})`,
+    }];
+    return {
+      key: String(group.sha256), file_name: incomingNames.join(', ') || primaryName,
+      details: existingSummary, note: hint, options,
+    };
+  });
+  return promptKnowledgeDuplicateDecisions({
+    title: 'Duplicate content detected',
+    description: 'InvenLens found files with identical content. Reuse an existing source or create a separate, numbered copy. Copies appear in the ingestion queue and join the selected Library after parsing/indexing.',
+    groups,
+    cancelLabel: 'Cancel import',
   });
 }
 
@@ -620,7 +671,7 @@ function promptKnowledgeImportDuplicates(staged) {
 async function finalizeKnowledgeImport(staged) {
   if (!staged?.requires_duplicate_decision) return staged;
   appendKnowledgeActivityLog('warning', 'IMPORT',
-    `${staged.duplicates?.length || 0} duplicate SHA-256 group(s) found; waiting for overwrite/copy choice.`);
+    `${staged.duplicates?.length || 0} duplicate-content group(s) found; waiting for reuse/copy choice.`);
   const choices = await promptKnowledgeImportDuplicates(staged);
   if (!choices) {
     await knowledgeApi('/api/knowledge/import/cancel', {
@@ -632,8 +683,9 @@ async function finalizeKnowledgeImport(staged) {
   const result = await knowledgeApi('/api/knowledge/import/resolve', {
     method: 'POST', body: JSON.stringify({batch_id: staged.batch_id, choices}),
   });
+  const copyNames = (result.copies || []).map(item => item.name).filter(Boolean);
   appendKnowledgeActivityLog('info', 'IMPORT',
-    `Duplicate decisions applied: ${result.uploaded || 0} physical copy/copies created; ${result.reused || 0} source reference(s) reused.`);
+    `Duplicate decisions applied: ${result.uploaded || 0} separate copy/copies created${copyNames.length ? ` (${copyNames.join(', ')})` : ''}; ${result.reused || 0} identical source reference(s) reused. Copies enter the Library after parsing/indexing.`);
   return result;
 }
 
@@ -683,7 +735,7 @@ async function processNativeHelperImport(item) {
     const scan = await scanKnowledgePaths(importPaths, {selectNew: true});
     knowledgeJobStatus.textContent = `File-manager import ready: ${importPaths.length} file(s) · `
       + `${scan.pdf_count || 0} PDFs · ${Number(scan.total_pages || 0).toLocaleString()} pages · ${scan.txt_count || 0} TXT files. `
-      + 'Choose Parse or Parse + Embed to continue.';
+      + 'Choose Parse or Parse + Embed to add these queued files to the selected Library.';
     appendKnowledgeActivityLog('success', 'FILE MANAGER',
       `Mirrored and scanned ${importPaths.length} file(s); parser queue updated. ${scan.pdf_count || 0} PDF(s), ${scan.txt_count || 0} TXT file(s).`);
     await knowledgeApi('/api/knowledge/import/helper-ack', {
@@ -930,7 +982,7 @@ async function uploadDroppedKnowledgeFiles(fileList) {
     scan.invalid_pdf_count ? `${scan.invalid_pdf_count} invalid PDF(s)` : '',
     rejected ? `${rejected} unsupported file(s) skipped` : '',
   ].filter(Boolean);
-  knowledgeJobStatus.textContent = `Drop complete: ${notes.join(' · ')}`;
+  knowledgeJobStatus.textContent = `Drop complete: ${notes.join(' · ')}. Imported copies are in the queue; run Parse or Parse and Embed to add them to the selected Library.`;
 }
 
 /**
@@ -1007,7 +1059,8 @@ async function browseKnowledge(kind) {
       const scan = await scanKnowledgePaths(importPaths, {selectNew: true});
       knowledgeJobStatus.textContent = `Import complete: ${imported.uploaded || 0} copied · ${imported.reused || 0} already imported · ` +
         `${scan.pdf_count} PDFs · ${scan.total_pages.toLocaleString()} pages · ${scan.txt_count} TXT files` +
-        (scan.invalid_pdf_count ? ` · ${scan.invalid_pdf_count} invalid PDF(s)` : '');
+        (scan.invalid_pdf_count ? ` · ${scan.invalid_pdf_count} invalid PDF(s)` : '') +
+        '. Imported copies are in the queue; run Parse or Parse and Embed to add them to the selected Library.';
     } catch (error) {
       knowledgeJobStatus.textContent = error.message || String(error);
     }
@@ -1558,116 +1611,88 @@ async function stopKnowledgeIngestion() {
 }
 
 /**
- * Ask how to resolve same-name files already stored in the destination topic.
- * A copy creates a distinct managed source; overwrite replaces only an
- * InvenLens-managed source and then retries the requested ingestion mode.
+ * Resolve Library-topic filename conflicts through the same shared duplicate handler
+ * used during import. A byte-identical source can be reused without reprocessing it.
  *
  * @param {Object} detail - Duplicate conflict response from the ingest API.
- * @param {string} mode - Requested parse/embed mode, used for accurate wording.
- * @returns {Promise<boolean>} Whether ingestion should be retried.
+ * @param {string} mode - Requested parse/embed mode, used for overwrite restrictions.
+ * @returns {Promise<boolean>} Whether selected files remain to be ingested.
  */
 async function resolveKnowledgeFilenameConflicts(detail, mode) {
   const conflicts = Array.isArray(detail?.conflicts) ? detail.conflicts : [];
   if (!conflicts.length) return false;
-  const safe = value => escapeHtml(String(value ?? ''));
   const operationText = mode === 'parse' ? 'parse it again'
     : mode === 'embed' ? 'embed it again' : 'parse and embed it again';
-  const dialogId = 'knowledge-duplicate-ingestion-dialog';
-  let dialog = document.getElementById(dialogId);
-  if (!dialog) {
-    dialog = document.createElement('dialog');
-    dialog.id = dialogId;
-    dialog.className = 'knowledge-duplicate-import-dialog';
-    document.body.appendChild(dialog);
-  }
-  dialog.innerHTML = `
-    <form method="dialog" class="knowledge-duplicate-import-modal">
-      <header class="knowledge-modal-header">
-        <div>
-          <h2>File already exists in this topic</h2>
-          <p>InvenLens found a file with the same name in the selected topic. Choose what to do with each selected file.</p>
-        </div>
-        <button class="icon-button" type="button" data-ingest-duplicate-cancel aria-label="Cancel ingestion">×</button>
-      </header>
-      <p class="knowledge-duplicate-group-existing">
-        <strong>Create a separate copy:</strong> keep the existing file and process a new copy. 
-        <strong>Overwrite:</strong> replace the stored file and ${safe(operationText)}. Overwriting changes the managed source used by every topic or library that references it. External originals are never overwritten.
-      </p>
-      <div class="knowledge-duplicate-groups">
-        ${conflicts.map((item, index) => `
-          <section class="knowledge-duplicate-group">
-            <div class="knowledge-duplicate-group-title">${safe(item.file_name || item.path)}</div>
-            <div class="knowledge-duplicate-group-existing">Already stored in ${safe(item.topic_name || 'the selected topic')}:<br>${safe(item.existing_path)}</div>
-            ${!item.overwrite_allowed
-              ? '<div class="knowledge-duplicate-group-meta">Overwrite is unavailable because the existing file is outside InvenLens-managed imports. You can create a separate copy.</div>'
-              : (mode === 'embed' && /\.pdf$/i.test(String(item.path || ''))
-                ? '<div class="knowledge-duplicate-group-meta">A PDF overwrite would make its parsed TXT sidecar stale. Use Parse and Embed to replace and rebuild it, or create a separate copy.</div>' : '')}
-            <label>What should InvenLens do?
-              <select data-ingest-duplicate-index="${index}">
-                <option value="" selected disabled>Choose an action</option>
-                <option value="copy">Create a separate copy and process it</option>
-                ${item.overwrite_allowed && !(mode === 'embed' && /\.pdf$/i.test(String(item.path || ''))) ? `<option value="overwrite">Overwrite existing file and ${safe(operationText)}</option>` : ''}
-              </select>
-            </label>
-          </section>`).join('')}
-      </div>
-      <footer class="knowledge-duplicate-actions">
-        <button type="button" class="secondary-button" data-ingest-duplicate-cancel>Cancel ${mode === 'parse' ? 'parsing' : mode === 'embed' ? 'embedding' : 'Parse and Embed'}</button>
-        <button type="button" class="primary-button" data-ingest-duplicate-continue disabled>Continue</button>
-      </footer>
-    </form>`;
-
-  const selects = [...dialog.querySelectorAll('[data-ingest-duplicate-index]')];
-  const continueButton = dialog.querySelector('[data-ingest-duplicate-continue]');
-  const updateContinueState = () => {
-    if (continueButton) continueButton.disabled = selects.some(select => !select.value);
-  };
-  selects.forEach(select => select.addEventListener('change', updateContinueState));
-
-  const decisions = await new Promise(resolve => {
-    let settled = false;
-    const finish = value => {
-      if (settled) return;
-      settled = true;
-      if (dialog.open) dialog.close();
-      resolve(value);
+  const groups = conflicts.map((item, index) => {
+    const identical = item.identical_content === true;
+    const pdfEmbedOnly = mode === 'embed' && /\.pdf$/i.test(String(item.path || ''));
+    const options = identical ? [{
+      value: 'reuse', label: 'Use existing file (identical content; no duplicate is created)',
+    }, {
+      value: 'copy', label: `Create a numbered copy (${item.suggested_name || knowledgeNumberedCopyExample(item.file_name || item.path)}) and process it`,
+    }] : [{
+      value: 'copy', label: `Create a numbered copy (${item.suggested_name || knowledgeNumberedCopyExample(item.file_name || item.path)}) and process it`,
+    }];
+    if (!identical && item.overwrite_allowed && !pdfEmbedOnly) {
+      options.push({
+        value: 'overwrite',
+        label: `Overwrite the managed file and ${operationText}`,
+      });
+    }
+    let note = '';
+    if (identical) {
+      note = 'The incoming file and the Library file have identical bytes. Reuse leaves the existing file untouched; Copy creates another document.';
+    } else if (!item.overwrite_allowed) {
+      note = 'Overwrite is unavailable because the existing source is not an InvenLens-managed document. The external original will not be modified.';
+    } else if (pdfEmbedOnly) {
+      note = 'Overwrite is unavailable for Embed only because it would leave the parsed TXT sidecar stale. Choose Parse and Embed, or create a copy.';
+    } else {
+      note = 'Overwrite replaces the managed source used by every topic or Library that references it.';
+    }
+    return {
+      key: `topic-${index}`,
+      file_name: String(item.file_name || item.path || 'Duplicate file'),
+      details: `Already stored in ${String(item.topic_name || 'the selected topic')}: ${String(item.existing_path || '')}`,
+      note,
+      options,
     };
-    dialog.querySelectorAll('[data-ingest-duplicate-cancel]').forEach(button => {
-      button.addEventListener('click', () => finish(null), {once: true});
-    });
-    continueButton?.addEventListener('click', () => {
-      finish(selects.map((select, index) => ({
-        incoming_path: String(conflicts[index].path),
-        existing_path: String(conflicts[index].existing_path),
-        topic_id: conflicts[index].topic_id || null,
-        action: select.value,
-      })));
-    }, {once: true});
-    dialog.addEventListener('cancel', event => {
-      event.preventDefault();
-      finish(null);
-    }, {once: true});
-    dialog.addEventListener('close', () => finish(null), {once: true});
-    dialog.showModal();
   });
-  if (!decisions) {
+  const choices = await promptKnowledgeDuplicateDecisions({
+    title: 'Duplicate file in the selected Library',
+    description: 'A file with the same name already exists in this Library topic. Reuse identical content, create a numbered copy, or overwrite a managed source when allowed.',
+    groups,
+    cancelLabel: mode === 'parse' ? 'Cancel parsing' : mode === 'embed' ? 'Cancel embedding' : 'Cancel Parse and Embed',
+  });
+  if (!choices) {
     knowledgeJobStatus.textContent = 'Ingestion cancelled. No existing files were changed.';
     return false;
   }
-
+  const decisions = conflicts.map((item, index) => ({
+    incoming_path: String(item.path),
+    existing_path: String(item.existing_path),
+    topic_id: item.topic_id || null,
+    action: choices[`topic-${index}`],
+  }));
   const resolved = await knowledgeApi('/api/knowledge/ingest/resolve-duplicates', {
     method: 'POST',
     body: JSON.stringify({library_id: ingestLibrarySelect.value, mode, decisions}),
   });
+  const results = Array.isArray(resolved.results) ? resolved.results : [];
+  const reusedIncoming = new Set(results.filter(item => item.action === 'reuse')
+    .map(item => String(item.incoming_path).toLowerCase()));
   const replacements = new Map(Object.entries(resolved.path_map || {}).map(
     ([incoming, destination]) => [String(incoming).toLowerCase(), String(destination)]
   ));
-  selectedKnowledgePaths = [...new Set(selectedKnowledgePaths.map(path =>
-    replacements.get(String(path).toLowerCase()) || path
-  ))];
+  // Reused documents already belong to this topic. Remove their incoming paths
+  // from the transient queue so the successful retry does not parse/embed them again.
+  selectedKnowledgePaths = [...new Set(selectedKnowledgePaths
+    .filter(path => !reusedIncoming.has(String(path).toLowerCase()))
+    .map(path => replacements.get(String(path).toLowerCase()) || path))];
   const mergedEntries = new Map();
   for (const entry of selectedKnowledgeEntries) {
-    const nextPath = replacements.get(String(entry.path).toLowerCase());
+    const originalKey = String(entry.path).toLowerCase();
+    if (reusedIncoming.has(originalKey)) continue;
+    const nextPath = replacements.get(originalKey);
     const updated = nextPath ? {
       ...entry, path: nextPath, name: nextPath.split(/[\\/]/).pop(),
       status: 'Ready to process', progress: '—',
@@ -1679,11 +1704,20 @@ async function resolveKnowledgeFilenameConflicts(detail, mode) {
   selectedKnowledgeEntries = [...mergedEntries.values()].sort(
     (a, b) => String(a.path).localeCompare(String(b.path))
   );
-  await scanKnowledgePaths(selectedKnowledgePaths, {selectNew: false});
-  const copies = (resolved.results || []).filter(item => item.action === 'copy').length;
-  const overwritten = (resolved.results || []).filter(item => item.action === 'overwrite').length;
-  knowledgeJobStatus.textContent = `Duplicate decisions applied: ${copies} separate copy/copies created; ${overwritten} existing file(s) overwritten. Retrying ${mode.replaceAll('_', ' ')}…`;
-  return true;
+  if (selectedKnowledgePaths.length) await scanKnowledgePaths(selectedKnowledgePaths, {selectNew: false});
+  const copies = results.filter(item => item.action === 'copy');
+  const overwritten = results.filter(item => item.action === 'overwrite').length;
+  const reused = results.filter(item => item.action === 'reuse').length;
+  const copyNames = copies.map(item => item.name).filter(Boolean);
+  const hasRemainingWork = selectedKnowledgeEntries.some(entry => {
+    if (entry.selected !== true) return false;
+    if (mode === 'parse') return entry.type === 'PDF' && entry.valid !== false;
+    if (mode === 'embed') return entry.type === 'TXT' || (entry.type === 'PDF' && entry.txt_exists);
+    return entry.type === 'TXT' || (entry.type === 'PDF' && entry.valid !== false);
+  });
+  knowledgeJobStatus.textContent = `Duplicate decisions applied: ${reused} existing document(s) reused; ${copies.length} numbered copy/copies created${copyNames.length ? ` (${copyNames.join(', ')})` : ''}; ${overwritten} managed file(s) overwritten.`
+    + (hasRemainingWork ? ` Retrying ${mode.replaceAll('_', ' ')}…` : ' No new processing is needed for the reused documents.');
+  return hasRemainingWork;
 }
 
 /**

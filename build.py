@@ -9,8 +9,8 @@ Build the distributable folder and Inno Setup installer:
 For a diagnostic build with a console window:
     python build.py --debug-console
 
-The active environment must already contain the working CUDA-enabled
-llama-cpp-python installation. This script never installs or replaces it.
+The active environment must already contain the working llama-cpp-python
+installation (CUDA, Vulkan, or CPU build). This script never installs or replaces it.
 """
 
 from __future__ import annotations
@@ -421,7 +421,7 @@ def main() -> None:
     except ImportError as exc:
         raise SystemExit(
             "llama-cpp-python is missing from this environment. Activate the "
-            "environment containing your working CUDA build and retry."
+            "environment containing your working llama-cpp-python backend build and retry."
         ) from exc
 
     # Preserve PyInstaller's work directory by default to keep incremental builds fast.
