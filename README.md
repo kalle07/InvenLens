@@ -221,7 +221,7 @@ Loading a chat model alone does not index your PDFs. Adding PDFs alone does not 
 
 Based on:<br>
 llama.cpp / llama-cpp-python	- Local GGUF model inference, chat, embeddings and reranking<br>
-PyMuPDF	PDF - reading, text extraction, page processing, images, drawings and formulas<br>
+PyMuPDF -	PDF reading, text extraction, page processing, images, drawings and formulas<br>
 LanceDB	- Persistent vector database and semantic retrieval<br>
 PyArrow	- Columnar data structures and vector database schemas<br>
 NumPy	- Vector calculations and similarity operations<br>
