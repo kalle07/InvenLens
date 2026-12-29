@@ -42,6 +42,19 @@ LOGGER = logging.getLogger(__name__)
 router = APIRouter()
 
 
+def _calculate_decode_metrics(
+    generated_tokens: int,
+    first_token_time: float | None,
+    generation_end: float,
+) -> tuple[float, float]:
+    """Return post-first-token decode duration and throughput."""
+    if first_token_time is None or generated_tokens <= 0:
+        return 0.0, 0.0
+    elapsed = max(0.0, generation_end - first_token_time)
+    speed = generated_tokens / elapsed if elapsed > 0 else 0.0
+    return elapsed, speed
+
+
 NO_SELECTED_DOCUMENTS_INSTRUCTION = (
     "CURRENT-TURN KNOWLEDGE RETRIEVAL STATUS\n\n"
     "Knowledge: ENABLED\n"
@@ -620,7 +633,6 @@ def _create_generation_response(
             raise HTTPException(status_code=413, detail=detail) from exc
         with application.state.generation_state_lock:
             application.state.generation_phase = "generation"
-        generation_start = time.perf_counter()
         generation_options: dict[str, Any] = {
             "messages": messages_for_generation,
             "temperature": TEMPERATURE,
@@ -675,6 +687,7 @@ def _create_generation_response(
         pending_parts: list[str] = []
         pending_kind: str | None = None
         chunk_count = 0
+        first_token_time: float | None = None
         persisted = False
         stream_outcome = "completed"
         stream_message = ""
@@ -688,10 +701,16 @@ def _create_generation_response(
             generated_text = "".join(generated_parts)
             generation_end = time.perf_counter()
             generated_tokens_native = usage.get("completion_tokens")
+            generated_text_for_count = "".join(all_generated_parts)
             generated_tokens = (
                 int(generated_tokens_native)
-                if isinstance(generated_tokens_native, int) and generated_tokens_native >= 0
-                else count_tokens(model, "".join(all_generated_parts), add_bos=False)
+                if isinstance(generated_tokens_native, int)
+                and generated_tokens_native > 0
+                else len(model.tokenize(
+                    generated_text_for_count.encode("utf-8"),
+                    add_bos=False,
+                    special=False,
+                ))
             )
 
             prompt_tokens_native = usage.get("prompt_tokens")
@@ -710,11 +729,10 @@ def _create_generation_response(
             )
             context_left = max(0, context_size - context_used)
             context_is_estimate = False
-            generation_seconds = max(0.0, generation_end - generation_start)
-            speed = (
-                generated_tokens / generation_seconds
-                if generation_seconds > 0 and generated_tokens > 0
-                else 0.0
+            # Match conventional decode throughput: exclude prompt evaluation
+            # and time-to-first-token, as in the direct llama.cpp benchmark.
+            generation_seconds, speed = _calculate_decode_metrics(
+                generated_tokens, first_token_time, generation_end
             )
 
             with session.lock:
@@ -793,6 +811,8 @@ def _create_generation_response(
                 if usage_update:
                     usage.update(usage_update)
                 if delta:
+                    if first_token_time is None:
+                        first_token_time = time.perf_counter()
                     all_generated_parts.append(delta)
                     if part_kind == "thinking" and not thinking_enabled:
                         # Thinking can still appear in a model's raw output even

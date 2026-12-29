@@ -43,6 +43,31 @@ DEFAULT_PARSER_CONFIG = {
     "max_items_per_page": 10,
     "cores": 0,
 }
+
+
+def _numbered_copy_filename(filename: str, used_names: Any) -> str:
+    """Return a visible duplicate filename such as ``report(1).pdf``.
+
+    Existing ``(n)`` suffixes are incremented so repeated copies remain a
+    simple sequence rather than becoming ``report(1)(1).pdf``.
+    """
+    name = Path(str(filename or "document")).name
+    suffix = Path(name).suffix
+    stem = Path(name).stem
+    match = re.match(r"^(.*)\((\d+)\)$", stem)
+    if match:
+        stem = match.group(1)
+        start = int(match.group(2)) + 1
+    else:
+        start = 1
+    used = {str(item).casefold() for item in (used_names or set())}
+    number = start
+    while True:
+        candidate = f"{stem}({number}){suffix}"
+        if candidate.casefold() not in used:
+            return candidate
+        number += 1
+
 class KnowledgeJobCancelled(Exception):
     """Raised when a user stops an ingestion job cooperatively."""
 
@@ -59,7 +84,7 @@ class KnowledgeDuplicateFilenameError(ValueError):
         names = ", ".join(sorted({str(item.get("file_name") or "file") for item in conflicts}))
         super().__init__(
             f"A file named {names} already exists in the destination topic. "
-            "Choose whether to create a separate copy or overwrite the existing managed file."
+            "Choose whether to reuse identical content, create a separate copy, or overwrite the existing managed file."
         )
 
 
@@ -277,6 +302,6 @@ __all__ = [
     "PARSER_VERSION", "CHUNKER_VERSION", "DEFAULT_PARSER_CONFIG",
     "KnowledgeJobCancelled", "KnowledgeRetrievalCancelled", "KnowledgeDuplicateFilenameError",
     "PARSER_BOOLEAN_OPTIONS", "_normalise_parser_config", "_now",
-    "_stable_document_id", "_sha256_file", "_iter_chunks", "_count_chunks", "_chunks",
+    "_stable_document_id", "_sha256_file", "_numbered_copy_filename", "_iter_chunks", "_count_chunks", "_chunks",
     "_normalise_vector",
 ]

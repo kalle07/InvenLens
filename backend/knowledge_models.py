@@ -89,6 +89,39 @@ class KnowledgeModelMixin:
             ) from exc
 
     @staticmethod
+    def _knowledge_models_force_cpu() -> bool:
+        """Return whether the selected startup device requires CPU Knowledge models."""
+        return os.environ.get("INVENLENS_FORCE_KNOWLEDGE_CPU", "0").strip().casefold() in {
+            "1", "true", "yes", "on"
+        }
+
+    @staticmethod
+    def _knowledge_models_force_gpu() -> bool:
+        """Return whether a selected dedicated GPU must host Knowledge models."""
+        return os.environ.get("INVENLENS_FORCE_KNOWLEDGE_GPU", "0").strip().casefold() in {
+            "1", "true", "yes", "on"
+        }
+
+    @classmethod
+    def _knowledge_models_device_policy_forced(cls) -> bool:
+        """Return whether the selected application device overrides model placement."""
+        return cls._knowledge_models_force_cpu() or cls._knowledge_models_force_gpu()
+
+    @classmethod
+    def _resolve_knowledge_gpu_layers(
+        cls, n_gpu_layers: int, requested_gpu_layers: int | None = None,
+    ) -> tuple[int, int]:
+        """Return effective and requested placement under the app-wide device policy."""
+        requested = int(n_gpu_layers if requested_gpu_layers is None else requested_gpu_layers)
+        if cls._knowledge_models_force_cpu():
+            effective = 0
+        elif cls._knowledge_models_force_gpu():
+            effective = -1
+        else:
+            effective = int(n_gpu_layers)
+        return effective, requested
+
+    @staticmethod
     def _load_llama_embedding(
         path: str, *, reranker: bool = False, n_gpu_layers: int = -1,
         embedding_config: dict[str, Any] | None = None,
@@ -143,6 +176,10 @@ class KnowledgeModelMixin:
             **load_options,
             "verbose": False, "embeddings": True,
         })
+        if KnowledgeModelMixin._knowledge_models_force_cpu():
+            # n_gpu_layers=0 keeps model weights on host; disable KQV offload too
+            # so an Intel UHD selected for chat cannot receive Knowledge buffers.
+            kwargs["offload_kqv"] = False
         # Keep embedder and reranker runtime contexts independent of the chat model.
         return LlamaEmbedding(**kwargs)
 
@@ -285,8 +322,9 @@ class KnowledgeModelMixin:
                     "Select the original embedder to keep document and query vectors compatible."
                 )
             embedding_config = normalize_embedding_config(embedding_config)
-        effective = int(n_gpu_layers)
-        requested = int(effective if requested_gpu_layers is None else requested_gpu_layers)
+        effective, requested = self._resolve_knowledge_gpu_layers(
+            n_gpu_layers, requested_gpu_layers
+        )
         resolved_path = str(Path(path).expanduser().resolve())
         if callable(operation_progress):
             operation_progress({
@@ -389,6 +427,9 @@ class KnowledgeModelMixin:
                 self.store.set_setting("embedder_path", resolved_path)
                 self.store.set_setting("embedder_gpu_layers", effective)
                 self.store.set_setting("embedder_gpu_layers_requested", requested)
+                self.store.set_setting(
+                    "embedder_gpu_layers_policy_forced", self._knowledge_models_device_policy_forced()
+                )
 
             try:
                 self._commit_operation(operation_commit, publish_model)
@@ -436,8 +477,12 @@ class KnowledgeModelMixin:
             settings.get("reranker_gpu_layers_requested", settings.get(legacy_gpu_setting)), -1
         )
         effective = self.store._parse_setting(settings.get(legacy_gpu_setting), requested)
+        policy_forced = settings.get("reranker_gpu_layers_policy_forced", False)
+        if isinstance(policy_forced, str):
+            policy_forced = policy_forced.strip().casefold() in {"1", "true", "yes", "on"}
+        restore_layers = requested if policy_forced else effective
         self.load_reranker(
-            str(path), int(effective if effective is not None else -1),
+            str(path), int(restore_layers if restore_layers is not None else -1),
             requested_gpu_layers=int(requested if requested is not None else -1),
         )
         return self.reranker is not None
@@ -457,8 +502,9 @@ class KnowledgeModelMixin:
         reranker_fingerprint = get_model_fingerprint(
             resolved_path, cancel_check=operation_check,
         )
-        effective = int(n_gpu_layers)
-        requested = int(effective if requested_gpu_layers is None else requested_gpu_layers)
+        effective, requested = self._resolve_knowledge_gpu_layers(
+            n_gpu_layers, requested_gpu_layers
+        )
         with GPU_LIFECYCLE_LOCK, self.index_lock, self.reranker_lock:
             self._check_operation(operation_check)
             if (
@@ -510,6 +556,9 @@ class KnowledgeModelMixin:
                 self.store.set_setting("reranker_path", resolved_path)
                 self.store.set_setting("reranker_gpu_layers", effective)
                 self.store.set_setting("reranker_gpu_layers_requested", requested)
+                self.store.set_setting(
+                    "reranker_gpu_layers_policy_forced", self._knowledge_models_device_policy_forced()
+                )
 
             try:
                 self._commit_operation(operation_commit, publish_model)

@@ -478,10 +478,21 @@ def _recalculate_placement_for_selected_context(
             reason += " Preserved manually edited values: " + ", ".join(preserved_fields) + "."
         return reason
 
+    initial_placement_guess = model_info.get("file_size_gpu_guess")
+    initial_placement_guess = (
+        initial_placement_guess if isinstance(initial_placement_guess, dict) else {}
+    )
+    uses_system_ram = initial_placement_guess.get("memory_budget_kind") == "system_ram"
+    placement_budget = (
+        runtime_settings.get("memory_budget_gib")
+        if uses_system_ram else runtime_settings.get("gpu_vram_gib")
+    )
+    if placement_budget is None:
+        placement_budget = initial_placement_guess.get("assumed_memory_budget_gib")
     estimate = estimate_placement_for_context(
         model_info,
         n_ctx=selected_context,
-        gpu_vram_gib=float(runtime_settings["gpu_vram_gib"]),
+        gpu_vram_gib=float(placement_budget or 0),
     )
     adjustment_parts = [
         f"Recalculated layer placement for N_CTX={selected_context:,} "

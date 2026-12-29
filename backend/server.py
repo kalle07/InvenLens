@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import gc
 import hmac
 import logging
 import os
@@ -184,6 +185,22 @@ def _restore_startup_models_with_readiness(
             finished.set()
 
 
+def _remaining_native_model_references(application: FastAPI, knowledge: object | None) -> list[str]:
+    """List chat/Knowledge models or workers that remain alive after shutdown."""
+    remaining: list[str] = []
+    for attribute, label in (("model", "chat model"), ("unpublished_model", "unpublished chat model")):
+        if getattr(application.state, attribute, None) is not None:
+            remaining.append(label)
+    if knowledge is not None:
+        for attribute, label in (("embedder", "embedder"), ("reranker", "reranker")):
+            if getattr(knowledge, attribute, None) is not None:
+                remaining.append(label)
+        worker = getattr(knowledge, "_ingestion_worker_thread", None)
+        if worker is not None and worker.is_alive():
+            remaining.append("active ingestion worker")
+    return remaining
+
+
 def _request_shutdown_cancellation(application: FastAPI) -> list[dict[str, object]]:
     """Signal active operations before application teardown waits on workers.
 
@@ -199,6 +216,8 @@ def _request_shutdown_cancellation(application: FastAPI) -> list[dict[str, objec
 @asynccontextmanager
 async def lifespan(application: FastAPI):
     """Start HTTP immediately; initialize the GGUF model in the background."""
+    application.state.native_model_cleanup_complete = None
+    os.environ["INVENLENS_MODEL_CLEANUP_COMPLETE"] = "pending"
     application.state.model = None
     application.state.model_path = None
     application.state.requested_model_path = None
@@ -282,6 +301,7 @@ async def lifespan(application: FastAPI):
         yield
     finally:
         cleanup_errors: list[str] = []
+        model_cleanup_errors: list[str] = []
 
         # Stop cancellable operations before waiting on native construction,
         # generation, ingestion, or GPU lifecycle locks. Native constructors
@@ -329,6 +349,12 @@ async def lifespan(application: FastAPI):
                 except Exception as exc:
                     message = f"Knowledge cleanup: {type(exc).__name__}: {exc}"
                     cleanup_errors.append(message)
+                    detail = str(exc).casefold()
+                    if any(token in detail for token in (
+                        "reranker unload", "embedder unload", "ingestion worker",
+                        "ingestion shutdown", "worker is still running",
+                    )):
+                        model_cleanup_errors.append(message)
                     print(f"SHUTDOWN WARNING: {message}")
 
             # Close both the active chat model and any unpublished model left
@@ -352,6 +378,7 @@ async def lifespan(application: FastAPI):
                     except Exception as exc:
                         message = f"{label} cleanup: {type(exc).__name__}: {exc}"
                         cleanup_errors.append(message)
+                        model_cleanup_errors.append(message)
                         print(f"SHUTDOWN WARNING: {message}")
                     else:
                         # Clear all aliases only after close returned normally.
@@ -359,8 +386,34 @@ async def lifespan(application: FastAPI):
                             if getattr(application.state, candidate, None) is model:
                                 setattr(application.state, candidate, None)
                         print(f"{label.capitalize()} unloaded.")
+                # Drop the loop-local alias as well; the last unpublished model
+                # may otherwise remain strongly referenced until lifespan exits.
+                model = None
         finally:
             generation_lock.release()
+
+        # Verify model objects are detached on both CPU and accelerator paths.
+        # A fresh process is not launched until this cleanup has run; it also
+        # waits for this process to exit so the OS reclaims any native memory
+        # that a backend failed to release explicitly.
+        gc.collect()
+        knowledge = getattr(application.state, "knowledge", None)
+        remaining_models = _remaining_native_model_references(application, knowledge)
+        if remaining_models:
+            model_cleanup_errors.append(
+                "Native model references remain after shutdown: " + ", ".join(remaining_models)
+            )
+
+        model_cleanup_complete = not model_cleanup_errors
+        application.state.native_model_cleanup_complete = model_cleanup_complete
+        os.environ["INVENLENS_MODEL_CLEANUP_COMPLETE"] = "1" if model_cleanup_complete else "0"
+        if model_cleanup_complete:
+            print("Native model cleanup verified: chat model, embedder and reranker are unloaded.")
+        else:
+            print(
+                "SHUTDOWN WARNING: Native model cleanup could not be verified: "
+                + "; ".join(model_cleanup_errors)
+            )
 
         if cleanup_errors:
             print(

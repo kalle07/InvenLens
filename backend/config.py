@@ -4,19 +4,19 @@ from __future__ import annotations
 
 import os
 
+from .storage.paths import APP_DATA_DIR
+from .resource_limits import physical_cpu_count
+
 # llama.cpp native log severity: 0=output, 1=error, 2=warning,
 # 3=info, 4=trace, 5=debug. Use 3 for normal initialization messages.
 # String aliases supported by llama-cpp-python are also accepted.
 VERBOSITY: int | str | bool = 3
 
 # Save captured native llama.cpp load logs as timestamped TXT files.
-# Files are written to the project's logs/ directory. Native log lines are
-# never printed directly to the console; parameter and VRAM summaries remain.
+# Use the stable per-user data directory so frozen PyInstaller builds never
+# attempt to write beneath the read-only _internal application bundle.
 SAVE_LLAMA_LOAD_LOG = True
-LLAMA_LOAD_LOG_DIR = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "logs",
-)
+LLAMA_LOAD_LOG_DIR = APP_DATA_DIR / "logs"
 
 # Chat-only lazy-loading policy. Each model role defines its own load-mode profile.
 LAZY_MODE = "AUTO"
@@ -68,7 +68,19 @@ MOE_CACHE_SIZE = 0
 MOE_CACHE_CPU_SHARE = 0.0
 
 # CPU threads
-N_THREADS = 8
+
+def default_generation_thread_count(physical_cores: int | None = None) -> int:
+    """Use physical CPU cores minus one, keeping at least one generation thread."""
+    cores = physical_cpu_count() if physical_cores is None else physical_cores
+    try:
+        return max(1, int(cores) - 1)
+    except (TypeError, ValueError):
+        return 1
+
+
+N_THREADS = default_generation_thread_count()
+# Keep prompt/batch processing predictable on CPU-only model loads.
+N_THREADS_BATCH = 8
 
 # Speculative decoding (MTP)
 ENABLE_SPECULATIVE_MTP = True
