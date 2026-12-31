@@ -7,7 +7,7 @@ This app is similar to JanAi, LM-Studio, Anything-LM and Koboldcpp, but focuses 
 If you need to search for a specific word or phrase, have a look at my repository "text snippets search".<br><br>
 
 
--> download (~130MB exe) + ~3GB Models<br>
+-> download (~130MB exe) + right after installation ~3GB Models<br>
 **EXE install ONLY FOR WINDOWS 10+ Nvidia and AMD GPU and Intel-ARC and CPU(only), VulKan**<br>
 https://github.com/kalle07/InvenLens/releases/download/alpha-102/InvenLens-Setup-1.0.2-vulkan.exe<br>
 <br>
