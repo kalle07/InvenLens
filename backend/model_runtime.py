@@ -637,6 +637,33 @@ def acquire_chat_generation(application: FastAPI) -> bool:
 
 
 
+def chat_model_reload_availability(application: FastAPI) -> dict[str, Any]:
+    """Describe whether the last successfully loaded chat GGUF can be restored.
+
+    This is a lightweight filesystem/state check for the browser status API. It
+    does not inspect GGUF metadata or initialize llama.cpp; generation still
+    performs the authoritative validation in :func:`ensure_chat_model_loaded`.
+    """
+    if getattr(application.state, "unpublished_model", None) is not None:
+        return {"available": False, "model_name": None}
+
+    remembered_path = (
+        getattr(application.state, "last_loaded_model_path", None)
+        or getattr(application.state, "model_path", None)
+    )
+    if not remembered_path:
+        return {"available": False, "model_name": None}
+
+    try:
+        model_path = Path(remembered_path).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return {"available": False, "model_name": None}
+
+    if not model_path.is_file() or model_path.suffix.casefold() != ".gguf":
+        return {"available": False, "model_name": None}
+    return {"available": True, "model_name": model_path.name}
+
+
 def ensure_chat_model_loaded(application: FastAPI) -> dict[str, Any]:
     """Reload the last successfully selected chat GGUF when a request needs it.
 

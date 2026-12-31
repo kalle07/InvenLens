@@ -46,6 +46,7 @@ class KnowledgeService(
         self.embedder_dimension: int | None = None
         self.embedder_gpu_layers: int | None = None
         self.embedder_requested_gpu_layers: int | None = None
+        self.embedder_device_id: str | None = None
         self.reranker: Any = None
         self.reranker_path: str | None = None
         self.reranker_name: str | None = None
@@ -53,6 +54,7 @@ class KnowledgeService(
         self._knowledge_model_name_cache: dict[str, str] = {}
         self.reranker_gpu_layers: int | None = None
         self.reranker_requested_gpu_layers: int | None = None
+        self.reranker_device_id: str | None = None
         self.embedder_lock = threading.RLock()
         self.reranker_lock = threading.RLock()
         # Re-entrant because lifecycle operations hold this lock while calling
@@ -348,6 +350,7 @@ class KnowledgeService(
     def create_library(
         self, name: str, embedder_id: str | None = None, *,
         n_gpu_layers: int | None = None,
+        device_id: str | None = None,
         operation_check: Callable[[], None] | None = None,
         operation_commit: Callable[[Callable[[], None]], bool] | None = None,
     ) -> dict[str, Any]:
@@ -361,8 +364,21 @@ class KnowledgeService(
             # Check switching constraints before inserting the library. Otherwise
             # a queued job could make activation fail after leaving an empty row.
             with self.library_switch_lock:
+                selected_device_id = str(
+                    device_id
+                    or self.store._parse_setting(self.store.settings().get("embedder_device_id"))
+                    or ""
+                ).strip()
+                if selected_device_id:
+                    try:
+                        from .model.device_runtime import resolve_model_device
+                        selected_device_id = str(resolve_model_device(selected_device_id).get("device_id") or selected_device_id)
+                    except ValueError:
+                        from .model.device_runtime import default_model_device
+                        selected_device_id = str(default_model_device().get("device_id") or "cpu")
                 model_change = (
                     self.embedder is None or self.embedder_identity != selected_embedder_id
+                    or (selected_device_id and self.embedder_device_id != selected_device_id)
                 )
                 if model_change:
                     with self._jobs_lock:
@@ -377,12 +393,12 @@ class KnowledgeService(
                     # The newly created library is the natural active target.
                     if operation_check is not None or operation_commit is not None:
                         self.activate_library(
-                            library["id"], n_gpu_layers,
+                            library["id"], n_gpu_layers, device_id=device_id,
                             operation_check=operation_check,
                             operation_commit=operation_commit,
                         )
                     else:
-                        self.activate_library(library["id"])
+                        self.activate_library(library["id"], device_id=device_id)
                 except Exception:
                     self.store.delete_library(library["id"])
                     raise
@@ -623,6 +639,7 @@ class KnowledgeService(
 
     def activate_library(
         self, library_id: str, n_gpu_layers: int | None = None, *,
+        device_id: str | None = None,
         operation_check: Callable[[], None] | None = None,
         operation_commit: Callable[[Callable[[], None]], bool] | None = None,
         operation_progress: Callable[[dict[str, Any]], None] | None = None,
@@ -636,7 +653,7 @@ class KnowledgeService(
             if callable(operation_progress):
                 operation_progress({"stage": "lifecycle_locks_acquired"})
             return self._activate_library_locked(
-                library_id, n_gpu_layers,
+                library_id, n_gpu_layers, device_id=device_id,
                 operation_check=operation_check, operation_commit=operation_commit,
                 operation_progress=operation_progress,
             )
@@ -681,6 +698,7 @@ class KnowledgeService(
 
     def _activate_library_locked(
         self, library_id: str, n_gpu_layers: int | None = None, *,
+        device_id: str | None = None,
         operation_check: Callable[[], None] | None = None,
         operation_commit: Callable[[Callable[[], None]], bool] | None = None,
         operation_progress: Callable[[dict[str, Any]], None] | None = None,
@@ -710,7 +728,11 @@ class KnowledgeService(
         if callable(operation_check):
             operation_check()
 
-        model_change = self.embedder is None or self.embedder_identity != embedder_id
+        saved_device_id = device_id or self._saved_knowledge_device_id("embedder_device_id")
+        model_change = (
+            self.embedder is None or self.embedder_identity != embedder_id
+            or (saved_device_id and getattr(self, "embedder_device_id", None) != saved_device_id)
+        )
         if n_gpu_layers is None:
             n_gpu_layers = (
                 self.embedder_gpu_layers if self.embedder is not None
@@ -729,6 +751,7 @@ class KnowledgeService(
             load_kwargs: dict[str, Any] = {
                 "embedding_config": dict(embedder.get("config") or {}),
                 "registered_embedder_id": str(embedder_id),
+                "device_id": saved_device_id,
             }
             if operation_progress is not None:
                 load_kwargs["operation_progress"] = operation_progress
@@ -775,6 +798,8 @@ class KnowledgeService(
             "database_path": str(self.vector_path),
             "embedding_dimension": self.embedder_dimension,
             "gpu_layers": self.embedder_gpu_layers,
+            "device_id": self.embedder_device_id,
+            "device": self._device_label(self.embedder_device_id),
         }
 
     def ensure_library_active(self, library_id: str) -> None:
@@ -791,8 +816,11 @@ class KnowledgeService(
         if embedder is None:
             raise RuntimeError("The selected library's embedder is not registered.")
         target_path = self._vector_path_for_embedder(embedder)
+        expected_device_id = self._saved_knowledge_device_id("embedder_device_id")
         if (self.active_embedder_id != embedder_id or self.embedder is None
-                or self.embedder_identity != embedder_id or self.vector_path.resolve() != target_path.resolve()):
+                or self.embedder_identity != embedder_id
+                or self.embedder_device_id != expected_device_id
+                or self.vector_path.resolve() != target_path.resolve()):
             self.activate_library(library_id)
         elif self.active_library_id != library_id:
             self.active_library_id = library_id

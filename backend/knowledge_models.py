@@ -24,6 +24,10 @@ from .model_load_profiles import (
     build_embedder_load_options,
     build_reranker_load_options,
 )
+from .model.device_runtime import (
+    _public_device_name, default_model_device, model_device_constructor_options,
+    public_model_devices, resolve_model_device,
+)
 
 
 class EmbedderNativeLoadError(RuntimeError):
@@ -90,41 +94,32 @@ class KnowledgeModelMixin:
 
     @staticmethod
     def _knowledge_models_force_cpu() -> bool:
-        """Return whether the selected startup device requires CPU Knowledge models."""
-        return os.environ.get("INVENLENS_FORCE_KNOWLEDGE_CPU", "0").strip().casefold() in {
-            "1", "true", "yes", "on"
-        }
+        """Legacy compatibility hook; Knowledge placement is now per model."""
+        return False
 
     @staticmethod
     def _knowledge_models_force_gpu() -> bool:
-        """Return whether a selected dedicated GPU must host Knowledge models."""
-        return os.environ.get("INVENLENS_FORCE_KNOWLEDGE_GPU", "0").strip().casefold() in {
-            "1", "true", "yes", "on"
-        }
+        """Legacy compatibility hook; Knowledge placement is now per model."""
+        return False
 
     @classmethod
     def _knowledge_models_device_policy_forced(cls) -> bool:
-        """Return whether the selected application device overrides model placement."""
-        return cls._knowledge_models_force_cpu() or cls._knowledge_models_force_gpu()
+        """No application-wide policy overrides independent Knowledge choices."""
+        return False
 
-    @classmethod
+    @staticmethod
     def _resolve_knowledge_gpu_layers(
-        cls, n_gpu_layers: int, requested_gpu_layers: int | None = None,
+        n_gpu_layers: int, requested_gpu_layers: int | None = None,
     ) -> tuple[int, int]:
-        """Return effective and requested placement under the app-wide device policy."""
+        """Preserve a model's requested layer count without app-wide overrides."""
         requested = int(n_gpu_layers if requested_gpu_layers is None else requested_gpu_layers)
-        if cls._knowledge_models_force_cpu():
-            effective = 0
-        elif cls._knowledge_models_force_gpu():
-            effective = -1
-        else:
-            effective = int(n_gpu_layers)
-        return effective, requested
+        return int(n_gpu_layers), requested
 
     @staticmethod
     def _load_llama_embedding(
         path: str, *, reranker: bool = False, n_gpu_layers: int = -1,
         embedding_config: dict[str, Any] | None = None,
+        compute_device: dict[str, Any] | None = None,
     ) -> Any:
         model_path = Path(path).expanduser().resolve()
         if not model_path.is_file():
@@ -168,18 +163,25 @@ class KnowledgeModelMixin:
             build_reranker_load_options(llama_cpp)
             if reranker else build_embedder_load_options(llama_cpp)
         )
+        selected_device = compute_device or default_model_device()
+        device_options = model_device_constructor_options(selected_device, llama_cpp)
+        effective_layers = (
+            0 if str(selected_device.get("backend") or "cpu").casefold() == "cpu"
+            else int(n_gpu_layers)
+        )
         kwargs.update({
-            "model_path": str(model_path), "n_gpu_layers": int(n_gpu_layers),
+            "model_path": str(model_path), "n_gpu_layers": effective_layers,
             "n_batch": 2048,
             "n_ubatch": 2048,
             "n_threads": max(1, os.cpu_count() or 8),
             **load_options,
             "verbose": False, "embeddings": True,
+            **{key: value for key, value in device_options.items() if key != "n_gpu_layers"},
         })
-        if KnowledgeModelMixin._knowledge_models_force_cpu():
-            # n_gpu_layers=0 keeps model weights on host; disable KQV offload too
-            # so an Intel UHD selected for chat cannot receive Knowledge buffers.
+        if str(selected_device.get("backend") or "cpu").casefold() == "cpu":
+            # CPU model roles never offload weights, KQV, or auxiliary operators.
             kwargs["offload_kqv"] = False
+            kwargs["op_offload"] = False
         # Keep embedder and reranker runtime contexts independent of the chat model.
         return LlamaEmbedding(**kwargs)
 
@@ -208,6 +210,18 @@ class KnowledgeModelMixin:
         if callable(close):
             close()
 
+    def _set_model_lifecycle_status(self, model_key: str, state: str, message: str) -> None:
+        """Update the model card's last lifecycle message when status state exists."""
+        statuses = getattr(self, "startup_model_status", None)
+        if not isinstance(statuses, dict):
+            return
+        lock = getattr(self, "_startup_models_lock", None)
+        if lock is None:
+            statuses[model_key] = {"status": state, "message": message}
+            return
+        with lock:
+            statuses[model_key] = {"status": state, "message": message}
+
     def _release_active_embedder(
         self, *, operation_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> bool:
@@ -228,6 +242,7 @@ class KnowledgeModelMixin:
         self.embedder_dimension = None
         self.embedder_gpu_layers = None
         self.embedder_requested_gpu_layers = None
+        self.embedder_device_id = None
 
         if previous_model is None:
             return False
@@ -266,6 +281,7 @@ class KnowledgeModelMixin:
         requested_gpu_layers: int | None = None,
         embedding_config: dict[str, Any] | None = None,
         registered_embedder_id: str | None = None,
+        device_id: str | None = None,
         operation_check: Callable[[], None] | None = None,
         operation_commit: Callable[[Callable[[], None]], bool] | None = None,
         operation_progress: Callable[[dict[str, Any]], None] | None = None,
@@ -322,14 +338,15 @@ class KnowledgeModelMixin:
                     "Select the original embedder to keep document and query vectors compatible."
                 )
             embedding_config = normalize_embedding_config(embedding_config)
-        effective, requested = self._resolve_knowledge_gpu_layers(
-            n_gpu_layers, requested_gpu_layers
-        )
+        compute_device = resolve_model_device(device_id)
+        requested = int(n_gpu_layers if requested_gpu_layers is None else requested_gpu_layers)
+        effective = 0 if compute_device.get("backend") == "cpu" else int(n_gpu_layers)
         resolved_path = str(Path(path).expanduser().resolve())
         if callable(operation_progress):
             operation_progress({
                 "stage": "waiting_for_model_locks", "model_path": resolved_path,
-                "device": "CPU" if effective == 0 else "GPU", "gpu_layers": effective,
+                "device": compute_device.get("name") or compute_device.get("description") or "GPU",
+                "device_id": compute_device.get("device_id"), "gpu_layers": effective,
             })
         with self.library_switch_lock, GPU_LIFECYCLE_LOCK, self.index_lock, self.embedder_lock:
             self._check_operation(operation_check)
@@ -341,6 +358,7 @@ class KnowledgeModelMixin:
                 and self.embedder_identity == identity
                 and self.embedding_config == dict(embedding_config or DEFAULT_EMBEDDING_CONFIG)
                 and self.embedder_gpu_layers == effective
+                and getattr(self, "embedder_device_id", None) == compute_device.get("device_id")
             ):
                 return {
                     "loaded": True, "already_loaded": True,
@@ -349,7 +367,8 @@ class KnowledgeModelMixin:
                     "embedder_id": identity if getattr(self, "registry_enabled", False) else None,
                     "model_path": resolved_path, "gpu_layers": effective,
                     "requested_gpu_layers": requested,
-                    "device": "CPU" if effective == 0 else "GPU",
+                    "device": compute_device.get("name") or compute_device.get("description") or "GPU",
+                    "device_id": compute_device.get("device_id"),
                     "cpu_threads": max(1, os.cpu_count() or 8),
                 }
 
@@ -364,7 +383,8 @@ class KnowledgeModelMixin:
                 operation_progress({
                     "stage": "native_constructor_start",
                     "model_path": resolved_path,
-                    "device": "CPU" if effective == 0 else "GPU",
+                    "device": compute_device.get("name") or compute_device.get("description") or "GPU",
+                    "device_id": compute_device.get("device_id"),
                     "gpu_layers": effective,
                     "message": (
                         "Starting llama-cpp-python embedding model construction. "
@@ -374,19 +394,22 @@ class KnowledgeModelMixin:
             try:
                 if getattr(self, "registry_enabled", False):
                     model = self._load_llama_embedding(
-                        resolved_path, n_gpu_layers=effective, embedding_config=embedding_config
+                        resolved_path, n_gpu_layers=effective, embedding_config=embedding_config,
+                        compute_device=compute_device,
                     )
                 else:
-                    model = self._load_llama_embedding(resolved_path, n_gpu_layers=effective)
+                    model = self._load_llama_embedding(
+                        resolved_path, n_gpu_layers=effective, compute_device=compute_device
+                    )
             except Exception as exc:
                 # A constructor may fail at the same time Stop is requested;
                 # report cancellation when it won, otherwise preserve the full
                 # exception type/message for the UI and backend log.
                 self._check_operation(operation_check)
-                device = "CPU" if effective == 0 else "GPU"
+                device_name = str(compute_device.get("name") or compute_device.get("device_id") or "selected device")
                 diagnostic = (
                     f"llama-cpp-python failed to construct embedder '{Path(resolved_path).name}' "
-                    f"on {device} (n_gpu_layers={effective}): {type(exc).__name__}: {exc}"
+                    f"on {device_name} (n_gpu_layers={effective}): {type(exc).__name__}: {exc}"
                 )
                 if effective != 0:
                     diagnostic += " Retry with Load-CPU to distinguish a CUDA/VRAM problem from a model-format problem."
@@ -423,13 +446,13 @@ class KnowledgeModelMixin:
                 self.pending_embedder_id = identity if getattr(self, "registry_enabled", False) else None
                 self.embedder_gpu_layers = effective
                 self.embedder_requested_gpu_layers = requested
+                self.embedder_device_id = str(compute_device.get("device_id") or "cpu")
                 self.embedder_dimension = dimension
                 self.store.set_setting("embedder_path", resolved_path)
                 self.store.set_setting("embedder_gpu_layers", effective)
                 self.store.set_setting("embedder_gpu_layers_requested", requested)
-                self.store.set_setting(
-                    "embedder_gpu_layers_policy_forced", self._knowledge_models_device_policy_forced()
-                )
+                self.store.set_setting("embedder_device_id", self.embedder_device_id)
+                self.store.set_setting("embedder_gpu_layers_policy_forced", False)
 
             try:
                 self._commit_operation(operation_commit, publish_model)
@@ -437,7 +460,11 @@ class KnowledgeModelMixin:
                 self._close_unpublished_model(model)
                 raise
             if callable(operation_progress):
-                operation_progress({"stage": "model_loaded", "device": "CPU" if effective == 0 else "GPU"})
+                operation_progress({
+                    "stage": "model_loaded",
+                    "device": compute_device.get("name") or compute_device.get("description") or "selected device",
+                    "device_id": compute_device.get("device_id"),
+                })
         return {
             "loaded": True, "already_loaded": False,
             "model_name": (registration.get("model_name") if getattr(self, "registry_enabled", False)
@@ -445,7 +472,8 @@ class KnowledgeModelMixin:
             "embedder_id": identity if getattr(self, "registry_enabled", False) else None,
             "model_path": resolved_path,
             "gpu_layers": effective, "requested_gpu_layers": requested,
-            "device": "CPU" if effective == 0 else "GPU",
+            "device": compute_device.get("name") or compute_device.get("description") or "GPU",
+            "device_id": compute_device.get("device_id"),
             "cpu_threads": max(1, os.cpu_count() or 8),
         }
 
@@ -458,6 +486,18 @@ class KnowledgeModelMixin:
         prefix = config.get("document_prefix" if purpose == "document" else "query_prefix", "")
         raw = self.embedder.embed(f"{prefix}{text}")
         return _normalise_vector(raw, normalize=config.get("normalization", "l2") == "l2")
+
+    def _saved_knowledge_device_id(self, setting_key: str) -> str:
+        """Return a saved Knowledge device, replacing unavailable IDs safely."""
+        settings = self.store.settings()
+        saved_value = self.store._parse_setting(settings.get(setting_key))
+        saved = str(saved_value or "").strip()
+        try:
+            return str(resolve_model_device(saved or None).get("device_id") or "cpu")
+        except ValueError:
+            fallback = str(default_model_device().get("device_id") or "cpu")
+            self.store.set_setting(setting_key, fallback)
+            return fallback
 
     def ensure_reranker_loaded(self) -> bool:
         """Lazily restore the remembered reranker when retrieval needs it.
@@ -477,13 +517,10 @@ class KnowledgeModelMixin:
             settings.get("reranker_gpu_layers_requested", settings.get(legacy_gpu_setting)), -1
         )
         effective = self.store._parse_setting(settings.get(legacy_gpu_setting), requested)
-        policy_forced = settings.get("reranker_gpu_layers_policy_forced", False)
-        if isinstance(policy_forced, str):
-            policy_forced = policy_forced.strip().casefold() in {"1", "true", "yes", "on"}
-        restore_layers = requested if policy_forced else effective
         self.load_reranker(
-            str(path), int(restore_layers if restore_layers is not None else -1),
+            str(path), int(effective if effective is not None else -1),
             requested_gpu_layers=int(requested if requested is not None else -1),
+            device_id=self._saved_knowledge_device_id("reranker_device_id"),
         )
         return self.reranker is not None
 
@@ -491,6 +528,7 @@ class KnowledgeModelMixin:
     def load_reranker(
         self, path: str, n_gpu_layers: int = -1, *,
         requested_gpu_layers: int | None = None,
+        device_id: str | None = None,
         operation_check: Callable[[], None] | None = None,
         operation_commit: Callable[[Callable[[], None]], bool] | None = None,
     ) -> dict[str, Any]:
@@ -502,9 +540,9 @@ class KnowledgeModelMixin:
         reranker_fingerprint = get_model_fingerprint(
             resolved_path, cancel_check=operation_check,
         )
-        effective, requested = self._resolve_knowledge_gpu_layers(
-            n_gpu_layers, requested_gpu_layers
-        )
+        compute_device = resolve_model_device(device_id)
+        requested = int(n_gpu_layers if requested_gpu_layers is None else requested_gpu_layers)
+        effective = 0 if compute_device.get("backend") == "cpu" else int(n_gpu_layers)
         with GPU_LIFECYCLE_LOCK, self.index_lock, self.reranker_lock:
             self._check_operation(operation_check)
             if (
@@ -512,30 +550,25 @@ class KnowledgeModelMixin:
                 and self.reranker_path == resolved_path
                 and getattr(self, "reranker_identity", None) == reranker_fingerprint.identity
                 and self.reranker_gpu_layers == effective
+                and getattr(self, "reranker_device_id", None) == compute_device.get("device_id")
             ):
                 return {
                     "loaded": True, "already_loaded": True,
                     "model_name": self.reranker_name or self._knowledge_model_display_name(resolved_path),
                     "model_path": resolved_path, "gpu_layers": effective,
                     "requested_gpu_layers": requested,
-                    "device": "CPU" if effective == 0 else "GPU",
+                    "device": compute_device.get("name") or compute_device.get("description") or "GPU",
+                    "device_id": compute_device.get("device_id"),
                     "cpu_threads": max(1, os.cpu_count() or 8),
                 }
 
-            old = self.reranker
-            if old is not None:
-                self._close_native_model(old)
-            self.reranker = None
-            self.reranker_path = None
-            self.reranker_name = None
-            self.reranker_identity = None
-            self.reranker_gpu_layers = None
-            self.reranker_requested_gpu_layers = None
+            self._release_active_reranker()
             self._check_operation(operation_check)
 
             try:
                 model = self._load_llama_embedding(
-                    resolved_path, reranker=True, n_gpu_layers=effective
+                    resolved_path, reranker=True, n_gpu_layers=effective,
+                    compute_device=compute_device,
                 )
             except Exception:
                 self._check_operation(operation_check)
@@ -553,12 +586,12 @@ class KnowledgeModelMixin:
                 self.reranker_identity = reranker_fingerprint.identity
                 self.reranker_gpu_layers = effective
                 self.reranker_requested_gpu_layers = requested
+                self.reranker_device_id = str(compute_device.get("device_id") or "cpu")
                 self.store.set_setting("reranker_path", resolved_path)
                 self.store.set_setting("reranker_gpu_layers", effective)
                 self.store.set_setting("reranker_gpu_layers_requested", requested)
-                self.store.set_setting(
-                    "reranker_gpu_layers_policy_forced", self._knowledge_models_device_policy_forced()
-                )
+                self.store.set_setting("reranker_device_id", self.reranker_device_id)
+                self.store.set_setting("reranker_gpu_layers_policy_forced", False)
 
             try:
                 self._commit_operation(operation_commit, publish_model)
@@ -570,9 +603,38 @@ class KnowledgeModelMixin:
             "model_name": self.reranker_name or self._knowledge_model_display_name(resolved_path),
             "model_path": resolved_path,
             "gpu_layers": effective, "requested_gpu_layers": requested,
-            "device": "CPU" if effective == 0 else "GPU",
+            "device": compute_device.get("name") or compute_device.get("description") or "GPU",
+            "device_id": compute_device.get("device_id"),
             "cpu_threads": max(1, os.cpu_count() or 8),
         }
+
+
+    def _release_active_reranker(self) -> bool:
+        """Close and dereference the sole active reranker before replacement."""
+        previous_model = self.reranker
+        self.reranker = None
+        self.reranker_path = None
+        self.reranker_name = None
+        self.reranker_identity = None
+        self.reranker_gpu_layers = None
+        self.reranker_requested_gpu_layers = None
+        self.reranker_device_id = None
+        if previous_model is None:
+            return False
+        close_error: str | None = None
+        try:
+            self._close_native_model(previous_model)
+        except Exception as exc:
+            close_error = f"{type(exc).__name__}: {exc}"
+            exc.__traceback__ = None
+        finally:
+            previous_model = None
+            gc.collect()
+        if close_error is not None:
+            raise RuntimeError(
+                f"Could not close the previous reranker; replacement loading was stopped: {close_error}"
+            )
+        return True
 
 
     def unload_reranker(
@@ -584,20 +646,8 @@ class KnowledgeModelMixin:
             self._check_operation(operation_check)
 
             def unload() -> None:
-                model = self.reranker
-                if model is not None:
-                    # Detach service references only after an explicit close
-                    # succeeds. Then drop the final local reference and collect
-                    # cycles before the next native model is unloaded/loaded.
-                    self._close_native_model(model)
-                self.reranker = None
-                self.reranker_path = None
-                self.reranker_name = None
-                self.reranker_identity = None
-                self.reranker_gpu_layers = None
-                self.reranker_requested_gpu_layers = None
-                model = None
-                gc.collect()
+                self._release_active_reranker()
+                self._set_model_lifecycle_status("reranker", "unloaded", "Reranker unloaded.")
 
             self._commit_operation(operation_commit, unload)
 
@@ -612,6 +662,7 @@ class KnowledgeModelMixin:
 
             def unload() -> None:
                 self._release_active_embedder()
+                self._set_model_lifecycle_status("embedder", "unloaded", "Embedder unloaded.")
 
             self._commit_operation(operation_commit, unload)
 
@@ -1018,9 +1069,10 @@ class KnowledgeModelMixin:
             )
             effective_gpu_layers = int(gpu_layers if gpu_layers is not None else -1)
             try:
-                loader(path, effective_gpu_layers)
+                device_id = self._saved_knowledge_device_id(f"{model_key}_device_id")
+                loader(path, effective_gpu_layers, device_id=device_id)
                 with self._startup_models_lock:
-                    device = "CPU" if effective_gpu_layers == 0 else "GPU"
+                    device = self._device_label(device_id)
                     self.startup_model_status[model_key] = {
                         "status": "loaded",
                         "message": f"Loaded {Path(path).name} · {device}",
@@ -1031,6 +1083,18 @@ class KnowledgeModelMixin:
                         "status": "failed", "message": f"Could not load {Path(path).name}: {type(exc).__name__}: {exc}",
                     }
         return {key: dict(value) for key, value in self.startup_model_status.items()}
+
+
+    @staticmethod
+    def _device_label(device_id: str | None) -> str:
+        """Resolve a user-facing device name, tolerating stale saved IDs."""
+        if not device_id:
+            return "CPU"
+        try:
+            device = resolve_model_device(str(device_id))
+        except ValueError:
+            return str(device_id)
+        return _public_device_name(device)
 
 
     def model_status(self) -> dict[str, Any]:
@@ -1075,11 +1139,23 @@ class KnowledgeModelMixin:
             "embedding_dimension": (self.embedder_dimension if getattr(self, "registry_enabled", False)
                                     else self.store._parse_setting(settings.get("embedding_dimension"))),
             "embedder_gpu_layers": self.embedder_gpu_layers if self.embedder is not None else self.store._parse_setting(settings.get("embedder_gpu_layers"), -1),
-            "embedder_device": ("CPU" if self.embedder_gpu_layers == 0 else "GPU") if self.embedder is not None else None,
+            "embedder_device": (
+                self._device_label(getattr(self, "embedder_device_id", None))
+                if self.embedder is not None else None
+            ),
+            "embedder_device_id": getattr(self, "embedder_device_id", None)
+                or self.store._parse_setting(settings.get("embedder_device_id"))
+                or default_model_device().get("device_id"),
             "embedder_requested_gpu_layers": self.embedder_requested_gpu_layers if self.embedder is not None else self.store._parse_setting(settings.get("embedder_gpu_layers_requested", settings.get("embedder_gpu_layers")), -1),
             "embedder_threads": max(1, os.cpu_count() or 8),
             "reranker_gpu_layers": self.reranker_gpu_layers if self.reranker is not None else self.store._parse_setting(settings.get("reranker_gpu_layers"), -1),
-            "reranker_device": ("CPU" if self.reranker_gpu_layers == 0 else "GPU") if self.reranker is not None else None,
+            "reranker_device": (
+                self._device_label(getattr(self, "reranker_device_id", None))
+                if self.reranker is not None else None
+            ),
+            "reranker_device_id": getattr(self, "reranker_device_id", None)
+                or self.store._parse_setting(settings.get("reranker_device_id"))
+                or default_model_device().get("device_id"),
             "reranker_requested_gpu_layers": self.reranker_requested_gpu_layers if self.reranker is not None else self.store._parse_setting(settings.get("reranker_gpu_layers_requested", settings.get("reranker_gpu_layers")), -1),
             "ann_index_type": self.store._parse_setting(vector_settings.get("ann_index_type")),
             "ann_indexed_row_count": self.store._parse_setting(vector_settings.get("ann_indexed_row_count"), 0),
@@ -1088,6 +1164,8 @@ class KnowledgeModelMixin:
             "chunk_overlap": self.store._parse_setting(settings.get("chunk_overlap"), DEFAULT_OVERLAP),
             "storage_path": str(self.store.path.parent),
             "vector_database_path": str(self.vector_path),
+            "available_compute_devices": public_model_devices(),
+            "default_compute_device_id": default_model_device().get("device_id"),
             "startup_model_status": {key: dict(value) for key, value in self.startup_model_status.items()},
         }
 

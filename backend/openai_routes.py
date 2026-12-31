@@ -262,8 +262,8 @@ def _openai_usage(
             message.get("tool_calls") or message.get("function_call")
             for message in messages
         ):
-            # The native C chat-template API does not expose OpenAI tool-schema
-            # rendering. Do not invent a prompt-usage number for these requests.
+            # If the selected Python chat handler cannot expose an exact prompt
+            # for a tool-enabled request, omit usage rather than invent a count.
             return None
         else:
             prompt_tokens = count_chat_prompt_tokens(
@@ -659,23 +659,28 @@ def openai_chat_completions(
             if body.max_completion_tokens is not None
             else body.max_tokens if body.max_tokens is not None else MAX_TOKENS
         )
-        uses_native_tool_prompt = bool(body.tools) or any(
+        uses_tool_prompt = bool(body.tools) or any(
             message.get("tool_calls") or message.get("function_call")
             for message in messages
         )
-        if uses_native_tool_prompt:
-            # OpenAI tool schemas/tool-call messages are formatted internally
-            # by llama-cpp-python's chat handler. The low-level C template API
-            # does not accept those fields, so do not substitute a different
-            # prompt or an approximate count. Let llama.cpp enforce n_ctx.
-            prompt_tokens_exact = None
-            effective_max_tokens = requested_max_tokens
-        else:
+        try:
             prompt_tokens_exact = count_chat_prompt_tokens(
                 model,
                 messages,
+                tools=body.tools,
+                tool_choice=body.tool_choice,
+                parallel_tool_calls=body.parallel_tool_calls,
                 reasoning_prefix=reasoning_prefix,
             )
+        except RuntimeError:
+            if not uses_tool_prompt:
+                raise
+            # Tool-enabled handlers can vary in how their prompt is exposed.
+            # Preserve the existing safe behaviour if exact capture is not
+            # available: let llama.cpp enforce the native context limit.
+            prompt_tokens_exact = None
+            effective_max_tokens = requested_max_tokens
+        else:
             effective_max_tokens = fit_generation_tokens(
                 context_size, prompt_tokens_exact, requested_max_tokens
             )

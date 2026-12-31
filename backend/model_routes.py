@@ -213,8 +213,12 @@ def status(request: Request, session_id: str = "default") -> dict[str, Any]:
             "models": {},
         }
 
+    reload_availability = model_runtime.chat_model_reload_availability(request.app)
+
     return {
         "loaded": model is not None and load_status == "ready",
+        "can_reload_chat_model": bool(reload_availability["available"]),
+        "reload_model_name": reload_availability["model_name"],
         "startup_models_ready": startup_models_ready,
         "startup_model_restore_status": startup_restore_status,
         "load_status": load_status,

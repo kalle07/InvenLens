@@ -13,7 +13,7 @@ from fastapi.responses import StreamingResponse
 from .api_models.chat import ChatRequest, QuerySuggestionsRequest
 from .api_models.session import MessageMutationRequest
 from .chat.tokenization import (
-    build_reasoning_options, count_chat_prompt_tokens, count_tokens, fit_generation_tokens,
+    build_reasoning_options, count_chat_prompt_tokens, fit_generation_tokens,
 )
 from .chat.formatting import iter_chat_stream, iter_chat_stream_events
 from .config import (
