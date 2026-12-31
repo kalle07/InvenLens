@@ -1169,6 +1169,9 @@ async function restoreHistory({clear = false} = {}) {
 
 let systemPromptSaveTimer = null;
 let systemPromptSaveQueue = Promise.resolve();
+let systemPromptLoadSequence = 0;
+let systemPromptResetInProgress = false;
+let systemPromptLoadPending = false;
 let lastSavedSystemPrompt = null;
 let lastSavedPromptWasEdited = false;
 let systemPromptModelRevision = null;
@@ -1182,13 +1185,21 @@ let systemPromptUserEdited = false;
  */
 async function loadSystemPrompt() {
   if (!systemPromptInput) return;
+  // Ignore reads while a reset is in progress. A read started before the reset
+  // must never overwrite the restored prompt after the DELETE has succeeded.
+  if (systemPromptResetInProgress) {
+    systemPromptLoadPending = true;
+    return;
+  }
+  systemPromptLoadPending = false;
+  const loadSequence = ++systemPromptLoadSequence;
   const requestedSessionId = sessionId;
   const response = await fetchWithTimeout(
     `/api/settings/system-prompt?session_id=${encodeURIComponent(requestedSessionId)}`
   );
   const result = await readApiJson(response, 'Could not load the system prompt setting.');
   const responseRevision = Number(result.revision);
-  if (requestedSessionId !== sessionId) return;
+  if (requestedSessionId !== sessionId || loadSequence !== systemPromptLoadSequence) return;
   if (
     Number.isFinite(responseRevision)
     && Number.isFinite(Number(systemPromptModelRevision))
@@ -1217,6 +1228,9 @@ async function loadSystemPrompt() {
  */
 async function persistSystemPrompt({force = false} = {}) {
   if (!systemPromptInput) return;
+  // Do not allow a blur/autosave to recreate the override while it is being
+  // removed by the restore action. The reset waits for saves already queued.
+  if (systemPromptResetInProgress) return systemPromptSaveQueue;
   clearTimeout(systemPromptSaveTimer);
   const value = systemPromptInput.value;
   const requestedSessionId = sessionId;
@@ -1286,7 +1300,10 @@ function updateSystemPromptStatus(knowledgeEnabled, promptState) {
  * @throws {Error} If the operation cannot complete.
  */
 async function resetSystemPromptToTemplate({silent = false} = {}) {
-  if (!systemPromptInput || !resetSystemPromptButton) return false;
+  if (!systemPromptInput || !resetSystemPromptButton || systemPromptResetInProgress) return false;
+  systemPromptResetInProgress = true;
+  // Invalidate every GET that was started before this reset.
+  const resetSequence = ++systemPromptLoadSequence;
   const requestedSessionId = sessionId;
   const requestedModelRevision = systemPromptModelRevision;
   clearTimeout(systemPromptSaveTimer);
@@ -1295,7 +1312,11 @@ async function resetSystemPromptToTemplate({silent = false} = {}) {
   try {
     // Let any already-started autosave finish before deleting the override.
     await systemPromptSaveQueue.catch(() => {});
-    if (requestedSessionId !== sessionId || requestedModelRevision !== systemPromptModelRevision) return;
+    if (
+      requestedSessionId !== sessionId
+      || requestedModelRevision !== systemPromptModelRevision
+      || resetSequence !== systemPromptLoadSequence
+    ) return false;
 
     const query = new URLSearchParams({session_id: requestedSessionId});
     if (Number.isFinite(Number(requestedModelRevision))) {
@@ -1305,12 +1326,22 @@ async function resetSystemPromptToTemplate({silent = false} = {}) {
       method: 'DELETE'
     });
     const result = await readApiJson(response, 'Could not restore the template system prompt.');
-    if (requestedSessionId !== sessionId || requestedModelRevision !== systemPromptModelRevision) return;
+    if (
+      requestedSessionId !== sessionId
+      || requestedModelRevision !== systemPromptModelRevision
+      || resetSequence !== systemPromptLoadSequence
+    ) return false;
 
     const restoredPrompt = typeof result.base_system_prompt === 'string'
       ? result.base_system_prompt
       : (typeof result.system_prompt === 'string' ? result.system_prompt : '');
     systemPromptInput.value = restoredPrompt;
+    // Reset the viewport as well as the value so the restored text is visibly
+    // presented from its beginning, even after the textarea was emptied/scrolled.
+    systemPromptInput.scrollTop = 0;
+    if (typeof systemPromptInput.setSelectionRange === 'function') {
+      systemPromptInput.setSelectionRange(0, 0);
+    }
     lastSavedSystemPrompt = restoredPrompt;
     lastSavedPromptWasEdited = false;
     systemPromptUserEdited = false;
@@ -1329,6 +1360,15 @@ async function resetSystemPromptToTemplate({silent = false} = {}) {
     throw error;
   } finally {
     resetSystemPromptButton.disabled = false;
+    systemPromptResetInProgress = false;
+    // A model/session transition may have requested a load during the reset.
+    // Perform that read now, after the restore operation is fully settled.
+    if (systemPromptLoadPending) {
+      systemPromptLoadPending = false;
+      loadSystemPrompt().catch(error => {
+        runtimeElement.textContent = error.message || String(error);
+      });
+    }
   }
 }
 
@@ -1338,6 +1378,7 @@ async function resetSystemPromptToTemplate({silent = false} = {}) {
  * @returns {void} No value.
  */
 function scheduleSystemPromptSave() {
+  if (systemPromptResetInProgress) return;
   systemPromptUserEdited = true;
   if (systemPromptStatus) systemPromptStatus.textContent = 'Unsaved changes';
   clearTimeout(systemPromptSaveTimer);

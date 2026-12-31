@@ -153,11 +153,13 @@ async function registerCurrentKnowledgeEmbedder() {
  * chat and the initial library-management scope.
  *
  * @param {string} embedderId - Registered embedder identity.
- * @param {number|null} gpuLayers - Requested GPU layer count, or null to reuse the current placement.
+ * @param {number|null} gpuLayers - Requested GPU layer count, or null to use the selected device default.
+ * @param {string|null} deviceId - Independently selected Knowledge embedder device.
  * @returns {Promise<Object>} Activated library information.
  */
-async function activateDefaultLibraryForEmbedder(embedderId, gpuLayers = null) {
-  const layers = gpuLayers === null ? null : Number(gpuLayers);
+async function activateDefaultLibraryForEmbedder(embedderId, gpuLayers = null, deviceId = null) {
+  const selectedDeviceId = String(deviceId || document.getElementById('knowledge-embedder-device')?.value || '').trim() || null;
+  const layers = gpuLayers === null ? (selectedDeviceId === 'cpu' ? 0 : -1) : Number(gpuLayers);
   const activated = await runKnowledgeModelOperation(
     'knowledge.embedder.activate', 'embedder', knowledgeEmbedderStatus,
     async ({request}) => {
@@ -187,7 +189,10 @@ async function activateDefaultLibraryForEmbedder(embedderId, gpuLayers = null) {
           if (!embedder) throw new Error('Registered embedder was not found.');
           const created = await request('/api/knowledge/libraries', {
             method: 'POST',
-            body: JSON.stringify({name: embedder.model_name, embedder_id: embedderId, n_gpu_layers: layers}),
+            body: JSON.stringify({
+              name: embedder.model_name, embedder_id: embedderId,
+              n_gpu_layers: layers, device_id: selectedDeviceId,
+            }),
           });
           library = created.library;
           activation = created.activation || null;
@@ -197,7 +202,7 @@ async function activateDefaultLibraryForEmbedder(embedderId, gpuLayers = null) {
       if (!activation) {
         activation = await request(
           `/api/knowledge/libraries/${encodeURIComponent(library.id)}/activate`,
-          {method: 'POST', body: JSON.stringify({n_gpu_layers: layers})}
+          {method: 'POST', body: JSON.stringify({n_gpu_layers: layers, device_id: selectedDeviceId})}
         );
       }
       return {library, activation};
@@ -322,12 +327,13 @@ async function selectKnowledgeEmbedderProfile(embedderId) {
   if (knowledgeWizardEmbedder) knowledgeWizardEmbedder.disabled = true;
   knowledgeEmbedderStatus.textContent = 'Checking selected embedder, verifying its GGUF, and preparing profile activation…';
   try {
-    const activated = await activateDefaultLibraryForEmbedder(embedderId, null);
+    const selectedDeviceId = document.getElementById('knowledge-embedder-device')?.value || null;
+    const activated = await activateDefaultLibraryForEmbedder(embedderId, null, selectedDeviceId);
     if (!activated) {
       await restoreKnowledgeEmbedderSelection('Profile switch stopped; the previously active profile was retained.');
       return;
     }
-    knowledgeEmbedderStatus.textContent = `Active profile: ${activated.embedder_name} · ${activated.library_name} · ${activated.gpu_layers === 0 ? 'CPU' : 'GPU'} · ready for embedding`;
+    knowledgeEmbedderStatus.textContent = `Active profile: ${activated.embedder_name} · ${activated.library_name} · ${activated.device || (activated.device_id === 'cpu' ? 'CPU' : 'selected device')} · ready for embedding`;
   } catch (error) {
     const failureMessage = `PROFILE ACTIVATION FAILED: ${error.message || error}`;
     try {
@@ -344,10 +350,10 @@ async function selectKnowledgeEmbedderProfile(embedderId) {
 /**
  * Registers the current GGUF and, when possible, activates its default library.
  *
- * @param {string} placement - Requested device placement: gpu or cpu.
+ * @param {string} deviceId - Explicit Knowledge embedder device ID.
  * @returns {Promise<void>}
  */
-async function registerAndActivateKnowledgeEmbedder(placement = 'gpu') {
+async function registerAndActivateKnowledgeEmbedder(deviceId = 'cpu') {
   let embedder;
   try {
     embedder = await registerCurrentKnowledgeEmbedder();
@@ -361,14 +367,15 @@ async function registerAndActivateKnowledgeEmbedder(placement = 'gpu') {
     return;
   }
 
-  const layers = placement === 'cpu' ? 0 : -1;
+  const selectedDeviceId = String(deviceId || 'cpu');
+  const layers = selectedDeviceId === 'cpu' ? 0 : -1;
   try {
-    const activated = await activateDefaultLibraryForEmbedder(embedder.id, layers);
+    const activated = await activateDefaultLibraryForEmbedder(embedder.id, layers, selectedDeviceId);
     if (!activated) {
       await restoreKnowledgeEmbedderSelection('Profile activation stopped; the registration was retained.');
       return;
     }
-    knowledgeEmbedderStatus.textContent = `Loaded: ${activated.embedder_name} · ${layers === 0 ? 'CPU' : 'GPU'} · ${activated.library_name}`;
+    knowledgeEmbedderStatus.textContent = `Loaded: ${activated.embedder_name} · ${activated.device || selectedDeviceId} · ${activated.library_name}`;
     updateKnowledgeModeButtons();
   } catch (error) {
     const failureMessage = `REGISTRATION SUCCEEDED, BUT EMBEDDER LOAD FAILED: ${error.message || error}`;

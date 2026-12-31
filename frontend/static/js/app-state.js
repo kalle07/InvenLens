@@ -382,6 +382,7 @@ let isGenerating = false;
 let pendingQueryExpansion = null;
 let queryGenerationActive = false;
 let modelReady = false;
+let canReloadChatModel = false;
 let modelContextSize = 0;
 let modelLoadStatus = 'unloaded';
 let historyRestored = false;

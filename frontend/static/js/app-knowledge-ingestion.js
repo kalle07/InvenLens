@@ -1068,17 +1068,30 @@ async function browseKnowledge(kind) {
 }
 
 /**
- * Loads the selected embedding or reranker model on the requested device.
+ * Loads the selected embedding or reranker model on the independently selected device.
  *
- * @param {string} kind - Type of item or operation, such as chat, folder, embedder, or reranker.
- * @param {string} [placement] - Requested model device placement.
+ * @param {string} kind - Model role: embedder or reranker.
+ * @param {string|null} [deviceId] - Explicit device ID; defaults to that role's selector.
  * @returns {Promise<void>} Resolves when the operation completes.
  * @throws {Error} If the operation cannot complete.
  */
-async function loadKnowledgeModel(kind, placement = 'gpu') {
+async function loadKnowledgeModel(kind, deviceId = null) {
+  const selectorId = kind === 'embedder'
+    ? 'knowledge-embedder-device'
+    : (kind === 'reranker' ? 'knowledge-reranker-device' : null);
+  const selector = selectorId ? document.getElementById(selectorId) : null;
+  if (!selectorId) throw new Error(`Unknown Knowledge model role: ${kind}`);
+  const selectedDeviceId = String(deviceId || selector?.value || 'cpu').trim();
+  const gpuLayers = selectedDeviceId === 'cpu' ? 0 : -1;
+  const statusElement = kind === 'embedder' ? knowledgeEmbedderStatus : knowledgeRerankerStatus;
+  const pathInput = kind === 'embedder' ? knowledgeEmbedderPath : knowledgeRerankerPath;
+  const selectedDevice = (window.latestKnowledgeStatus?.available_compute_devices || [])
+    .find(device => device.device_id === selectedDeviceId);
+  const deviceLabel = selectedDevice?.name || (selectedDeviceId === 'cpu' ? 'CPU' : selectedDeviceId);
+
   if (kind === 'embedder' && typeof registerAndActivateKnowledgeEmbedder === 'function') {
     try {
-      await registerAndActivateKnowledgeEmbedder(placement);
+      await registerAndActivateKnowledgeEmbedder(selectedDeviceId);
     } catch (error) {
       const failure = error.message || String(error);
       try {
@@ -1095,47 +1108,59 @@ async function loadKnowledgeModel(kind, placement = 'gpu') {
     }
     return;
   }
-  const path = String(knowledgeRerankerPath?.value || '').trim();
-  const gpuLayers = placement === 'cpu' ? 0 : -1;
-  const device = placement === 'cpu' ? 'CPU' : 'GPU';
-  if (!path) { knowledgeRerankerStatus.textContent = 'Select a GGUF model first.'; return; }
-  knowledgeRerankerStatus.textContent = `Loading on ${device}…`;
+  if (!pathInput?.value.trim()) { statusElement.textContent = 'Select a GGUF model first.'; return; }
+  statusElement.textContent = `Loading on ${deviceLabel}…`;
   try {
     const result = await runKnowledgeModelOperation(
-      'knowledge.reranker.load', 'reranker', knowledgeRerankerStatus,
-      ({request}) => request('/api/knowledge/models/reranker/load', {
-        method: 'POST', body: JSON.stringify({model_path: path, n_gpu_layers: gpuLayers})
-      })
+      `knowledge.${kind}.load`, kind, statusElement,
+      ({request}) => request(
+        kind === 'embedder'
+          ? '/api/knowledge/models/embedder/load'
+          : '/api/knowledge/models/reranker/load',
+        {
+          method: 'POST', body: JSON.stringify({
+            model_path: pathInput.value.trim(), n_gpu_layers: gpuLayers, device_id: selectedDeviceId,
+          })
+        }
+      )
     );
     if (!result) {
       await refreshKnowledgeStatus();
       const latest = window.latestKnowledgeStatus || {};
-      const residency = latest.reranker_loaded
-        ? `Reranker remains loaded: ${latest.reranker_name || 'model'} (${latest.reranker_device || 'device unknown'}).`
-        : 'No reranker instance is currently loaded.';
-      knowledgeRerankerStatus.textContent = `Reranker load stopped. ${residency}`;
+      const isLoaded = kind === 'reranker' ? latest.reranker_loaded : latest.embedder_loaded;
+      const currentDevice = kind === 'reranker' ? latest.reranker_device : latest.embedder_device;
+      const currentName = kind === 'reranker' ? latest.reranker_name : latest.embedder_name;
+      const residency = isLoaded
+        ? `Previous instance remains loaded: ${currentName || kind} on ${currentDevice || 'unknown device'}.`
+        : `No ${kind} instance is currently loaded.`;
+      statusElement.textContent = `${kind} load stopped. ${residency}`;
       updateKnowledgeModeButtons();
       return;
     }
-    knowledgeRerankerStatus.textContent = result.already_loaded
-      ? `Already loaded: ${result.model_name} · ${result.device || device}`
-      : `Loaded: ${result.model_name} · ${result.device || device}`;
-    setKnowledgeModelPath('reranker', result.model_path, 'backend');
+    statusElement.textContent = result.already_loaded
+      ? `Already loaded: ${result.model_name} · ${result.device || deviceLabel}`
+      : `Loaded: ${result.model_name} · ${result.device || deviceLabel}`;
+    setKnowledgeModelPath(kind, result.model_path, 'backend');
+    if (typeof refreshKnowledgeModelResidency === 'function') {
+      await refreshKnowledgeModelResidency();
+    }
   } catch (error) {
     const failureMessage = error.message || String(error);
     try {
       const latest = await knowledgeApi('/api/knowledge/status');
       await refreshKnowledgeStatus();
-      knowledgeRerankerStatus.textContent = latest.reranker_loaded
-        ? `Load failed: ${failureMessage} · Current instance remains loaded on ${latest.reranker_device || 'its previous device'} (${latest.reranker_name || 'model'})`
+      const isLoaded = kind === 'reranker' ? latest.reranker_loaded : latest.embedder_loaded;
+      const currentDevice = kind === 'reranker' ? latest.reranker_device : latest.embedder_device;
+      const currentName = kind === 'reranker' ? latest.reranker_name : latest.embedder_name;
+      statusElement.textContent = isLoaded
+        ? `Load failed: ${failureMessage} · Current instance remains loaded on ${currentDevice || 'its previous device'} (${currentName || kind})`
         : `Load failed: ${failureMessage}`;
       updateKnowledgeModeButtons();
     } catch (_) {
-      knowledgeRerankerStatus.textContent = `Load failed: ${failureMessage}`;
+      statusElement.textContent = `Load failed: ${failureMessage}`;
     }
   }
 }
-
 
 /**
  * Runs Knowledge metadata and vector garbage collection.
@@ -2338,32 +2363,27 @@ document.getElementById('delete-knowledge-topic')?.addEventListener('click', () 
 });
 document.getElementById('browse-embedder')?.addEventListener('click', () => browseKnowledge('embedder').catch(error => { knowledgeEmbedderStatus.textContent = error.message; appendKnowledgeActivityLog('error', 'EMBEDDER BROWSE', error.message || error); }));
 document.getElementById('browse-reranker')?.addEventListener('click', () => browseKnowledge('reranker').catch(error => { knowledgeRerankerStatus.textContent = error.message; appendKnowledgeActivityLog('error', 'RERANKER BROWSE', error.message || error); }));
-document.getElementById('load-embedder')?.addEventListener('click', () => loadKnowledgeModel('embedder', 'gpu'));
-document.getElementById('load-embedder-cpu')?.addEventListener('click', () => loadKnowledgeModel('embedder', 'cpu'));
+document.getElementById('load-embedder')?.addEventListener('click', () => loadKnowledgeModel('embedder'));
 document.getElementById('unload-embedder')?.addEventListener('click', async () => {
   try {
     const result = await runKnowledgeModelOperation(
       'knowledge.embedder.unload', 'embedder', knowledgeEmbedderStatus,
       ({request}) => request('/api/knowledge/models/embedder/unload', {method: 'POST', body: '{}'})
     );
-    if (!result) {
-      await refreshKnowledgeStatus();
-      knowledgeEmbedderStatus.textContent += ' · Unload stopped before native cleanup.';
-      updateKnowledgeModeButtons();
-      return;
-    }
     await refreshKnowledgeStatus();
-    knowledgeEmbedderStatus.textContent = 'Not loaded';
-    knowledgeEmbedderLoaded = false;
-    updateKnowledgeModeButtons();
+    knowledgeJobStatus.textContent = result
+      ? 'Embedder unload completed. The reranker is managed independently.'
+      : 'Embedder unload stopped before native cleanup; live model status was refreshed.';
   } catch (error) {
     const failureMessage = error.message || String(error);
-    try { await refreshKnowledgeStatus(); } catch (_) { /* retain the action error */ }
-    knowledgeEmbedderStatus.textContent = `Could not unload embedder: ${failureMessage}`;
+    try { await refreshKnowledgeStatus(); }
+    catch (refreshError) {
+      knowledgeJobStatus.textContent = `Could not refresh model status: ${refreshError.message || refreshError}`;
+    }
+    knowledgeJobStatus.textContent = `Could not unload embedder: ${failureMessage}`;
   }
 });
-document.getElementById('load-reranker')?.addEventListener('click', () => loadKnowledgeModel('reranker', 'gpu'));
-document.getElementById('load-reranker-cpu')?.addEventListener('click', () => loadKnowledgeModel('reranker', 'cpu'));
+document.getElementById('load-reranker')?.addEventListener('click', () => loadKnowledgeModel('reranker'));
 document.getElementById('unload-reranker')?.addEventListener('click', async () => {
   try {
     const result = await runKnowledgeModelOperation(
@@ -2371,13 +2391,16 @@ document.getElementById('unload-reranker')?.addEventListener('click', async () =
       ({request}) => request('/api/knowledge/models/reranker/unload', {method: 'POST', body: '{}'})
     );
     await refreshKnowledgeStatus();
-    if (!result) knowledgeRerankerStatus.textContent += ' · Unload stopped before native cleanup.';
-    else knowledgeRerankerStatus.textContent = 'Not loaded';
-    updateKnowledgeModeButtons();
+    knowledgeJobStatus.textContent = result
+      ? 'Reranker unload completed. The embedder is managed independently.'
+      : 'Reranker unload stopped before native cleanup; live model status was refreshed.';
   } catch (error) {
     const failureMessage = error.message || String(error);
-    try { await refreshKnowledgeStatus(); } catch (_) { /* retain the action error */ }
-    knowledgeRerankerStatus.textContent = `Could not unload reranker: ${failureMessage}`;
+    try { await refreshKnowledgeStatus(); }
+    catch (refreshError) {
+      knowledgeJobStatus.textContent = `Could not refresh model status: ${refreshError.message || refreshError}`;
+    }
+    knowledgeJobStatus.textContent = `Could not unload reranker: ${failureMessage}`;
   }
 });
 document.getElementById('browse-knowledge-files')?.addEventListener('click', () => browseKnowledge('documents').catch(error => { knowledgeJobStatus.textContent = error.message; }));

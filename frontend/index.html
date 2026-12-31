@@ -34,18 +34,18 @@
   <!-- Ordered classic-script feature modules share the legacy app scope; bootstrap loads last. -->
   <script defer src="/static/js/app-operations.js?v=4"></script>
   <script defer src="/static/js/app-knowledge-library-sync.js?v=1"></script>
-  <script defer src="/static/js/app-state.js?v=12"></script>
+  <script defer src="/static/js/app-state.js?v=13"></script>
   <script defer src="/static/js/app-markdown.js?v=4"></script>
   <script defer src="/static/js/app-messages.js?v=13"></script>
   <script defer src="/static/js/app-library.js?v=4"></script>
-  <script defer src="/static/js/app-chat.js?v=12"></script>
-  <script defer src="/static/js/app-knowledge-tree.js?v=17"></script>
-  <script defer src="/static/js/app-knowledge-ingestion.js?v=19"></script>
+  <script defer src="/static/js/app-chat.js?v=14"></script>
+  <script defer src="/static/js/app-knowledge-tree.js?v=19"></script>
+  <script defer src="/static/js/app-knowledge-ingestion.js?v=21"></script>
   <script defer src="/static/js/app-knowledge-registry.js?v=3"></script>
   <script defer src="/static/js/app-knowledge-events.js?v=5"></script>
-  <script defer src="/static/js/app-model.js?v=10"></script>
+  <script defer src="/static/js/app-model.js?v=11"></script>
   <script defer src="/static/js/app-chat-attachments.js?v=6"></script>
-  <script defer src="/static/js/app-bootstrap.js?v=6"></script>
+  <script defer src="/static/js/app-bootstrap.js?v=7"></script>
 </head>
 <body>
   <div id="app-toast" class="app-toast" role="status" aria-live="polite" hidden></div>
@@ -186,8 +186,8 @@
                 <h3>Embedding model</h3>
                 <div class="knowledge-model-actions">
                   <button id="browse-embedder" class="secondary-button" type="button">Browse</button>
-                  <button id="load-embedder" class="secondary-button" type="button">LOAD-GPU</button>
-                  <button id="load-embedder-cpu" class="secondary-button" type="button">Load-CPU</button>
+                  <label class="knowledge-device-select">Load on<select id="knowledge-embedder-device" aria-label="Embedding model compute device"><option value="cpu">CPU</option></select></label>
+                  <button id="load-embedder" class="secondary-button" type="button">Load</button>
                   <button id="unload-embedder" class="secondary-button" type="button">Unload</button>
                   <button id="stop-knowledge-embedder-operation" class="danger-button" type="button" hidden>STOP</button>
                 </div>
@@ -243,8 +243,8 @@
                 <h3>Optional reranker</h3>
                 <div class="knowledge-model-actions">
                   <button id="browse-reranker" class="secondary-button" type="button">Browse</button>
-                  <button id="load-reranker" class="secondary-button" type="button">LOAD-GPU</button>
-                  <button id="load-reranker-cpu" class="secondary-button" type="button">Load-CPU</button>
+                  <label class="knowledge-device-select">Load on<select id="knowledge-reranker-device" aria-label="Reranker compute device"><option value="cpu">CPU</option></select></label>
+                  <button id="load-reranker" class="secondary-button" type="button">Load</button>
                   <button id="unload-reranker" class="secondary-button" type="button">Unload</button>
                   <button id="stop-knowledge-reranker-operation" class="danger-button" type="button" hidden>STOP</button>
                 </div>
@@ -256,6 +256,7 @@
               </div>
             </div>
           </div>
+          <p class="knowledge-import-help">The embedder and reranker are managed independently. Unloading one leaves the other loaded; either can be loaded automatically again when a later Knowledge retrieval needs it.</p>
           <div class="knowledge-storage-note">
             <strong id="knowledge-index-stats">0 documents · 0 chunks</strong>
             <span id="knowledge-storage-path">Metadata: data/knowledge/metadata.sqlite</span>

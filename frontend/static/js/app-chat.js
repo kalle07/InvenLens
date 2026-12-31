@@ -185,6 +185,33 @@ function updateModelActionButtons() {
 }
 
 /**
+ * Returns whether a chat request can be accepted in the current model state.
+ * An unloaded model is requestable only when the backend confirms that the
+ * last successfully loaded GGUF is still available for automatic restoration.
+ * @returns {boolean} True when sending can proceed immediately or via lazy reload.
+ */
+function canSubmitChatRequest() {
+  return modelReady || (
+    canReloadChatModel && modelLoadStatus === 'unloaded'
+  );
+}
+
+/**
+ * Keeps the composer, send button and prompt suggestions aligned with the
+ * active model lifecycle and automatic-reload availability.
+ * @returns {void}
+ */
+function updateChatComposerAvailability() {
+  const transitioning = modelLoadStatus === 'loading' || modelLoadStatus === 'unloading';
+  const disabled = isGenerating || transitioning || !canSubmitChatRequest();
+  inputElement.disabled = disabled;
+  sendButton.disabled = disabled;
+  document.querySelectorAll('.suggestion').forEach(button => {
+    button.disabled = disabled;
+  });
+}
+
+/**
  * Updates the UI state for an active generation request.
  *
  * @param {number} value - Value to format, display, or store.
@@ -192,9 +219,8 @@ function updateModelActionButtons() {
  */
 function setGenerating(value) {
   isGenerating = value;
-  inputElement.disabled = !modelReady || value;
+  updateChatComposerAvailability();
   if (queryExpansionToggle) queryExpansionToggle.disabled = value;
-  sendButton.disabled = !modelReady || value;
   sendButton.hidden = value;
   const modelOperation = window.operationCoordinator?.current('model.lifecycle');
   stopButton.hidden = value ? queryGenerationActive : !modelOperation;
@@ -219,7 +245,11 @@ function setGenerating(value) {
   chatTreeElement?.querySelectorAll('[data-drag-kind]').forEach(item => {
     item.draggable = !value && !switchingChat;
   });
-  if (value) runtimeElement.textContent = 'Preparing request…';
+  if (value) {
+    runtimeElement.textContent = !modelReady && canReloadChatModel
+      ? 'Loading the last chat model before sending…'
+      : 'Preparing request…';
+  }
   updateModelActionButtons();
 }
 
@@ -526,7 +556,7 @@ function updateQueryExpansionHint(status = null) {
     hint.textContent = 'Turn Knowledge ON to generate search questions.';
     return;
   }
-  if (typeof modelReady !== 'undefined' && !modelReady) {
+  if (typeof modelReady !== 'undefined' && !canSubmitChatRequest()) {
     hint.textContent = 'Load a chat model before generating search questions.';
     return;
   }
@@ -564,7 +594,7 @@ function updateQueryExpansionHint(status = null) {
  */
 async function sendMessage(rawMessage) {
   const messageText = rawMessage.trim();
-  if (!messageText || isGenerating || !modelReady) return;
+  if (!messageText || isGenerating || !canSubmitChatRequest()) return;
 
   const command = messageText.toLowerCase();
   if (command === '/think on' || command === '/think off' || command === '/think') {
@@ -633,6 +663,10 @@ async function submitChatMessage(messageText, knowledgeQueries) {
     // Checkbox/profile changes save asynchronously. Flush the latest snapshot
     // before posting /api/chat so retrieval cannot read the previous selection.
     await saveKnowledgeChatSettings({strict: true});
+    const knowledgeUsedForRequest = Boolean(
+      document.getElementById('chat-use-knowledge')?.checked
+      || document.getElementById('chat-use-plagiarism')?.checked
+    );
     if (operation.cancelRequested || targetChatId !== sessionId) {
       throw new DOMException('The operation was cancelled.', 'AbortError');
     }
@@ -665,6 +699,15 @@ async function submitChatMessage(messageText, knowledgeQueries) {
       embedderNoticeShown: embedderPreflight.noticeShown,
     });
     if (streamResult?.stale) return;
+    // Retrieval lazily reloads the selected embedder and, when enabled, the
+    // reranker. Refresh only the two residency indicators; do not rebuild the
+    // Library manager tree after every chat turn.
+    if (knowledgeUsedForRequest && targetChatId === sessionId
+        && typeof refreshKnowledgeModelResidency === 'function') {
+      await refreshKnowledgeModelResidency().catch(error => {
+        console.warn('Could not refresh Knowledge model residency after chat:', error);
+      });
+    }
   } catch (error) {
     if (operation?.cancelRequested || error?.name === 'AbortError') {
       if (targetChatId === sessionId) {
@@ -1152,7 +1195,7 @@ async function deleteMessage(message) {
  */
 async function sendMessageFromBubble(message, editedContent = message.text) {
   const content = editedContent.trim();
-  if (!content || isGenerating || !modelReady || message.pending) return;
+  if (!content || isGenerating || !canSubmitChatRequest() || message.pending) return;
 
   const targetChatId = sessionId;
   const operationCoordinator = window.operationCoordinator;
@@ -1162,7 +1205,9 @@ async function sendMessageFromBubble(message, editedContent = message.text) {
   let branchApplied = false;
   let assistantMessage = null;
   setGenerating(true);
-  runtimeElement.textContent = 'Starting new branch…';
+  runtimeElement.textContent = !modelReady && canReloadChatModel
+    ? 'Loading the last chat model before repeating…'
+    : 'Starting new branch…';
 
   try {
     operation = await operationCoordinator.start('chat.generate', {
@@ -1434,14 +1479,17 @@ async function fetchWithTimeout(
  * @param {string} status - Current model or operation status.
  * @returns {void} No value.
  */
-function setModelStatus(status) {
+function setModelStatus(status, canReload = undefined) {
   modelLoadStatus = status || 'unloaded';
   modelReady = modelLoadStatus === 'ready';
-  inputElement.disabled = !modelReady || isGenerating;
-  sendButton.disabled = !modelReady || isGenerating;
-  document.querySelectorAll('.suggestion').forEach(button => {
-    button.disabled = !modelReady;
-  });
+  if (typeof canReload === 'boolean') {
+    canReloadChatModel = canReload;
+  } else if (modelReady) {
+    // A successful explicit or automatic load establishes a valid selection.
+    // Keep this true after unload until the status API verifies the file again.
+    canReloadChatModel = true;
+  }
+  updateChatComposerAvailability();
   updateModelActionButtons();
 }
 

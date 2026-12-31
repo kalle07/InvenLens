@@ -74,7 +74,7 @@ async function initialize() {
         }
       }
 
-      setModelStatus(loadStatus);
+      setModelStatus(loadStatus, status.can_reload_chat_model === true);
       if (loadStatus === 'ready' && status.loaded) {
         statusElement.textContent = status.model_name || 'Model loaded';
         if (!isGenerating && !modelActionPending) {
@@ -102,7 +102,9 @@ async function initialize() {
           : 'Releasing model resources… Conversation history is being kept.';
       } else if (loadStatus === 'unloaded') {
         statusElement.textContent = 'Model unloaded';
-        runtimeElement.textContent = 'Conversation history retained. Open a GGUF model to continue.';
+        runtimeElement.textContent = status.can_reload_chat_model === true
+          ? `Conversation history retained. Send a message to reload ${status.reload_model_name || 'the last chat model'} automatically.`
+          : 'Conversation history retained. Open a GGUF model to continue.';
       } else if (loadStatus === 'error') {
         statusElement.textContent = 'Model operation failed';
         runtimeElement.textContent = status.load_error || 'Unknown model initialization error.';

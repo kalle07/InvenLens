@@ -1552,6 +1552,137 @@ async function loadKnowledgeChatState() {
 }
 
 /**
+ * Populate the independent embedder/reranker device selectors from startup hardware detection.
+ * @param {Object} status - Knowledge status payload.
+ * @returns {void}
+ */
+function refreshKnowledgeModelDeviceSelectors(status) {
+  const devices = Array.isArray(status?.available_compute_devices)
+    ? status.available_compute_devices : [{device_id: 'cpu', backend: 'cpu', name: 'CPU'}];
+  const normalized = devices.filter(item => item && item.device_id)
+    .map(item => ({
+      device_id: String(item.device_id),
+      backend: String(item.backend || 'cpu').toLowerCase(),
+      name: String(item.display_name || item.name || item.description || item.device_id),
+    }));
+  if (!normalized.some(item => item.device_id === 'cpu')) {
+    normalized.unshift({device_id: 'cpu', backend: 'cpu', name: 'CPU'});
+  }
+  const selectorIds = {
+    embedder: 'knowledge-embedder-device',
+    reranker: 'knowledge-reranker-device',
+  };
+  const populate = (kind, savedId) => {
+    const selectorId = selectorIds[kind];
+    const select = selectorId ? document.getElementById(selectorId) : null;
+    if (!select) return;
+    const currentValue = String(select.value || '');
+    const userSelected = select.dataset.userSelected === 'true';
+    const preferred = userSelected ? currentValue : String(savedId || status.default_compute_device_id || 'cpu');
+    select.replaceChildren();
+    normalized.forEach(device => {
+      const option = document.createElement('option');
+      option.value = device.device_id;
+      option.textContent = device.backend === 'cpu' ? 'CPU' : device.name;
+      select.appendChild(option);
+    });
+    select.value = normalized.some(item => item.device_id === preferred)
+      ? preferred : String(status.default_compute_device_id || 'cpu');
+    if (!normalized.some(item => item.device_id === select.value)) select.value = 'cpu';
+  };
+  populate('embedder', status.embedder_device_id);
+  populate('reranker', status.reranker_device_id);
+}
+
+for (const selectorId of ['knowledge-embedder-device', 'knowledge-reranker-device']) {
+  document.getElementById(selectorId)?.addEventListener('change', event => {
+    event.currentTarget.dataset.userSelected = 'true';
+  });
+}
+
+/**
+ * Formats the live residency of one independently managed Knowledge model.
+ *
+ * The model's loaded flag is authoritative. Startup restoration details are
+ * useful only while that restoration is still pending/loading or when it
+ * failed; an old startup message saying "Loaded" must never imply that a
+ * model remains resident after an explicit unload.
+ *
+ * @param {'embedder'|'reranker'} kind - Knowledge model role.
+ * @param {Object} status - Current response from /api/knowledge/status.
+ * @returns {string} Visible status for the model card.
+ */
+function formatKnowledgeModelStatus(kind, status) {
+  const loaded = Boolean(status?.[`${kind}_loaded`]);
+  const name = status?.[`${kind}_name`] || (kind === 'embedder' ? 'Embedder' : 'Reranker');
+  if (loaded) {
+    const device = status?.[`${kind}_device`]
+      || (Number(status?.[`${kind}_gpu_layers`]) === 0 ? 'CPU' : 'GPU');
+    return `Loaded: ${name} · ${device}`;
+  }
+
+  const startup = status?.startup_model_status?.[kind] || {};
+  const startupState = String(startup.status || '').toLowerCase();
+  if (startupState === 'pending' || startupState === 'loading') {
+    return startup.message || 'Loading at startup…';
+  }
+  if (startupState === 'failed' || startupState === 'not_found') {
+    return `Not loaded · ${startup.message || 'Startup loading failed.'}`;
+  }
+  return 'Not loaded';
+}
+
+/**
+ * Applies the authoritative live residency flags to the two model cards.
+ *
+ * @param {Object} status - Current Knowledge model status response.
+ * @returns {void} No value.
+ */
+function applyKnowledgeModelResidencyStatus(status) {
+  knowledgeEmbedderLoaded = Boolean(status?.embedder_loaded);
+  knowledgeEmbedderStatus.textContent = formatKnowledgeModelStatus('embedder', status);
+  knowledgeRerankerStatus.textContent = formatKnowledgeModelStatus('reranker', status);
+
+  const unloadEmbedderButton = document.getElementById('unload-embedder');
+  const unloadRerankerButton = document.getElementById('unload-reranker');
+  if (unloadEmbedderButton) unloadEmbedderButton.disabled = !knowledgeEmbedderLoaded;
+  if (unloadRerankerButton) unloadRerankerButton.disabled = !Boolean(status?.reranker_loaded);
+}
+
+/**
+ * Refreshes only live model residency after a chat retrieval may have lazily loaded models.
+ *
+ * Unlike refreshKnowledgeStatus(), this does not rebuild library selectors or
+ * reload the Knowledge manager tree.
+ *
+ * @returns {Promise<Object>} The latest Knowledge status payload.
+ * @throws {Error} If the backend status request fails.
+ */
+async function refreshKnowledgeModelResidency() {
+  const status = await knowledgeApi('/api/knowledge/status');
+  window.latestKnowledgeStatus = {...(window.latestKnowledgeStatus || {}), ...status};
+  applyKnowledgeModelResidencyStatus(status);
+  if (typeof updateKnowledgeModeButtons === 'function') updateKnowledgeModeButtons();
+  return status;
+}
+
+/**
+ * Returns whether the backend still has a one-time Knowledge model startup
+ * restoration in progress. The status payload is the sole source of truth;
+ * no separate frontend startup variables are required.
+ *
+ * @param {Object} status - Current /api/knowledge/status response.
+ * @returns {boolean} True while either Knowledge model is pending or loading.
+ */
+function hasPendingKnowledgeModelStartup(status) {
+  const startupModels = status?.startup_model_status || {};
+  const embedderStartup = startupModels.embedder || {};
+  const rerankerStartup = startupModels.reranker || {};
+  return [embedderStartup.status, rerankerStartup.status]
+    .some(value => ['pending', 'loading'].includes(String(value || '').toLowerCase()));
+}
+
+/**
  * Refreshes Knowledge model, storage, and ingestion status.
  *
  * @returns {Promise<void>} Resolves when the operation completes.
@@ -1560,6 +1691,7 @@ async function loadKnowledgeChatState() {
 async function refreshKnowledgeStatus() {
   const status = await knowledgeApi('/api/knowledge/status');
   window.latestKnowledgeStatus = status;
+  refreshKnowledgeModelDeviceSelectors(status);
   if (!isKnowledgeModelPathManual('embedder') && !knowledgeEmbedderSelect?.value) {
     setKnowledgeModelPath('embedder', status.embedder_path || DEFAULT_KNOWLEDGE_EMBEDDER, 'backend');
   }
@@ -1580,20 +1712,7 @@ async function refreshKnowledgeStatus() {
     ? Math.max(0, Math.min(maxChunkOverlap, rawChunkOverlap)) : 200;
   if (chunkSizeInput) chunkSizeInput.value = String(chunkSize);
   if (chunkOverlapInput) chunkOverlapInput.value = String(chunkOverlap);
-  knowledgeEmbedderLoaded = Boolean(status.embedder_loaded);
-  const startupModels = status.startup_model_status || {};
-  const embedderStartup = startupModels.embedder || {};
-  const rerankerStartup = startupModels.reranker || {};
-  knowledgeEmbedderStatus.textContent = status.embedder_loaded
-    ? `Loaded: ${status.embedder_name} · ${status.embedder_device || (Number(status.embedder_gpu_layers) === 0 ? 'CPU' : 'GPU')}`
-    : (['pending', 'loading'].includes(embedderStartup.status)
-      ? (embedderStartup.message || 'Loading at startup…')
-      : (embedderStartup.message || 'Not loaded'));
-  knowledgeRerankerStatus.textContent = status.reranker_loaded
-    ? `Loaded: ${status.reranker_name} · ${status.reranker_device || (Number(status.reranker_gpu_layers) === 0 ? 'CPU' : 'GPU')}`
-    : (['pending', 'loading'].includes(rerankerStartup.status)
-      ? (rerankerStartup.message || 'Loading at startup…')
-      : (rerankerStartup.message || 'Not loaded'));
+  applyKnowledgeModelResidencyStatus(status);
   knowledgeIndexStats.textContent = `${status.indexed_document_count} / ${status.document_count} indexed documents · ${status.chunk_count} chunks`;
   knowledgeStoragePath.textContent = `Metadata and vectors: ${status.storage_path}`;
   knowledgeLibraries = status.libraries || [];
@@ -1641,8 +1760,7 @@ async function refreshKnowledgeStatus() {
 
   updateKnowledgeModeButtons();
   if (typeof updateQueryExpansionHint === 'function') updateQueryExpansionHint(status);
-  const startupPending = [embedderStartup.status, rerankerStartup.status]
-    .some(value => value === 'pending' || value === 'loading');
+  const startupPending = hasPendingKnowledgeModelStartup(status);
   if (startupPending && knowledgeStartupPollTimer === null) {
     knowledgeStartupPollTimer = window.setInterval(() => {
       refreshKnowledgeStatus().catch(error => {
