@@ -73,14 +73,18 @@ def knowledge_create_library(body: KnowledgeLibraryRequest, request: Request) ->
         kwargs = {}
         if context:
             kwargs = {
-                "n_gpu_layers": body.n_gpu_layers,
                 "operation_check": lambda: _knowledge_operation_check(context),
                 "operation_commit": lambda action: _knowledge_operation_commit(
                     context, action, phase="committing_embedder_profile"
                 ),
             }
         service = _knowledge_service(request.app)
-        library = service.create_library(body.name, body.embedder_id, **kwargs)
+        library = service.create_library(
+            body.name, body.embedder_id,
+            n_gpu_layers=body.n_gpu_layers,
+            device_id=body.device_id,
+            **kwargs,
+        )
         outcome, message = "completed", "Library created and embedder profile activated."
         response: dict[str, Any] = {"library": library}
         if context:
@@ -96,6 +100,8 @@ def knowledge_create_library(body: KnowledgeLibraryRequest, request: Request) ->
                 "database_path": str(service.vector_path),
                 "embedding_dimension": service.embedder_dimension,
                 "gpu_layers": service.embedder_gpu_layers,
+                "device_id": service.embedder_device_id,
+                "device": service._device_label(service.embedder_device_id),
             }
         return response
     except OperationCancelledError as exc:
@@ -168,7 +174,9 @@ def knowledge_activate_library(
                 ),
                 "operation_progress": publish_activation_progress,
             }
-        result = service.activate_library(library_id, body.n_gpu_layers, **kwargs)
+        result = service.activate_library(
+            library_id, body.n_gpu_layers, device_id=body.device_id, **kwargs
+        )
         outcome, message = "completed", "Embedder profile activated and model is loaded."
         return result
     except OperationCancelledError as exc:

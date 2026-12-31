@@ -13,6 +13,7 @@ class KnowledgeModelRequest(BaseModel):
 
     model_path: str = Field(min_length=1, max_length=4096)
     n_gpu_layers: int = Field(default=-1, ge=-1, le=4096)
+    device_id: str | None = Field(default=None, min_length=1, max_length=512)
     embedding_config: dict[str, Any] | None = None
 
 
@@ -34,6 +35,7 @@ class KnowledgeLibraryActivateRequest(BaseModel):
     """Activate the embedder and vector database assigned to one library."""
 
     n_gpu_layers: int | None = Field(default=None, ge=-1, le=4096)
+    device_id: str | None = Field(default=None, min_length=1, max_length=512)
 
 
 class KnowledgeLibraryEmbedderAssignmentRequest(BaseModel):
@@ -151,6 +153,7 @@ class KnowledgeLibraryRequest(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     embedder_id: str | None = Field(default=None, min_length=64, max_length=64)
     n_gpu_layers: int | None = Field(default=None, ge=-1, le=4096)
+    device_id: str | None = Field(default=None, min_length=1, max_length=512)
 
 
 class KnowledgeTopicRequest(BaseModel):

@@ -130,6 +130,10 @@ def _classify_device_class(
     """Classify a device for discrete-GPU-first recommendation ranking."""
     if backend == "cpu":
         return "cpu"
+    # The CUDA backend is NVIDIA-specific even when GGML exposes only a
+    # generic name such as "CUDA0" instead of the physical GPU model.
+    if backend == "cuda":
+        return "discrete"
     if integrated:
         return "integrated"
 
@@ -142,7 +146,7 @@ def _classify_device_class(
 
 
 def _device_priority_rank(device: dict[str, Any]) -> int:
-    """Return the tier: external/dedicated GPU, CPU-only, then integrated GPU."""
+    """Rank dedicated GPUs first, CPU-only second, and other Vulkan devices last."""
     device_class = device.get("device_class")
     if device_class is None:
         backend = str(device.get("backend") or "").casefold()
@@ -155,10 +159,11 @@ def _device_priority_rank(device: dict[str, Any]) -> int:
         device_class = _classify_device_class(
             backend, vendor, name, description, integrated
         )
-    # Unknown non-integrated devices are still dedicated accelerators; keep
-    # them with external GPUs rather than preferring CPU or an iGPU.
-    return {"discrete": 0, "other": 0, "cpu": 1, "integrated": 2}.get(
-        str(device_class), 0
+    # Do not let an unclassified Vulkan adapter outrank the CPU merely
+    # because it reports a large shared-memory pool. Only known dedicated
+    # NVIDIA/AMD GPUs and discrete Intel Arc boards belong in tier 1.
+    return {"discrete": 0, "cpu": 1, "integrated": 2, "other": 3}.get(
+        str(device_class), 3
     )
 
 
@@ -246,6 +251,135 @@ def _run_nvidia_smi() -> list[dict[str, Any]]:
 
 def _decode_native_string(value: bytes | None) -> str:
     return value.decode("utf-8", errors="replace") if value else ""
+
+
+def _vulkan_physical_device_names() -> list[str]:
+    """Read physical Vulkan adapter names through the Windows Vulkan loader.
+
+    GGML's generic backend API can report names such as ``VULKAN0`` and a
+    description of just ``Vulkan``. The Vulkan loader exposes the actual
+    physical-device model names. This runs only inside the isolated startup
+    probe process and does not initialize llama.cpp in the main process.
+    """
+    if os.name != "nt" or not hasattr(ctypes, "WinDLL"):
+        return []
+
+    class VkApplicationInfo(ctypes.Structure):
+        _fields_ = [
+            ("sType", ctypes.c_uint32),
+            ("pNext", ctypes.c_void_p),
+            ("pApplicationName", ctypes.c_char_p),
+            ("applicationVersion", ctypes.c_uint32),
+            ("pEngineName", ctypes.c_char_p),
+            ("engineVersion", ctypes.c_uint32),
+            ("apiVersion", ctypes.c_uint32),
+        ]
+
+    class VkInstanceCreateInfo(ctypes.Structure):
+        _fields_ = [
+            ("sType", ctypes.c_uint32),
+            ("pNext", ctypes.c_void_p),
+            ("flags", ctypes.c_uint32),
+            ("pApplicationInfo", ctypes.POINTER(VkApplicationInfo)),
+            ("enabledLayerCount", ctypes.c_uint32),
+            ("ppEnabledLayerNames", ctypes.POINTER(ctypes.c_char_p)),
+            ("enabledExtensionCount", ctypes.c_uint32),
+            ("ppEnabledExtensionNames", ctypes.POINTER(ctypes.c_char_p)),
+        ]
+
+    instance = ctypes.c_void_p()
+    try:
+        loader = ctypes.WinDLL("vulkan-1.dll")
+        create_instance = loader.vkCreateInstance
+        enumerate_devices = loader.vkEnumeratePhysicalDevices
+        get_properties = loader.vkGetPhysicalDeviceProperties
+        destroy_instance = loader.vkDestroyInstance
+
+        create_instance.argtypes = [
+            ctypes.POINTER(VkInstanceCreateInfo), ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        create_instance.restype = ctypes.c_int32
+        enumerate_devices.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        enumerate_devices.restype = ctypes.c_int32
+        get_properties.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        get_properties.restype = None
+        destroy_instance.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        destroy_instance.restype = None
+
+        app_info = VkApplicationInfo(
+            0, None, b"InvenLens device probe", 1,
+            b"InvenLens", 1, 1 << 22,
+        )
+        create_info = VkInstanceCreateInfo(
+            1, None, 0, ctypes.pointer(app_info), 0, None, 0, None,
+        )
+        if create_instance(ctypes.byref(create_info), None, ctypes.byref(instance)) != 0:
+            return []
+
+        count = ctypes.c_uint32()
+        if enumerate_devices(instance, ctypes.byref(count), None) != 0 or count.value == 0:
+            return []
+        handles = (ctypes.c_void_p * count.value)()
+        if enumerate_devices(instance, ctypes.byref(count), handles) != 0:
+            return []
+
+        names: list[str] = []
+        for handle in handles[:count.value]:
+            # VkPhysicalDeviceProperties begins with five uint32 fields
+            # followed by deviceName[256]. Allocate the complete native
+            # structure buffer while reading only this stable prefix.
+            properties = ctypes.create_string_buffer(4096)
+            get_properties(handle, ctypes.byref(properties))
+            raw_name = properties.raw[20:276].split(b"\0", 1)[0]
+            name = raw_name.decode("utf-8", errors="replace").strip()
+            names.append(name)
+        return names
+    except (OSError, AttributeError, TypeError, ValueError):
+        return []
+    finally:
+        if instance.value:
+            try:
+                destroy_instance(instance, None)
+            except (OSError, AttributeError, TypeError):
+                pass
+
+
+def _apply_vulkan_physical_names(
+    devices: list[dict[str, Any]], physical_names: list[str],
+) -> None:
+    """Replace generic GGML Vulkan labels when enumeration order matches."""
+    vulkan_devices = [item for item in devices if item.get("backend") == "vulkan"]
+    if not vulkan_devices or not physical_names:
+        return
+    indices = sorted(
+        int(item.get("backend_index", -1)) for item in vulkan_devices
+        if isinstance(item.get("backend_index"), int)
+        and not isinstance(item.get("backend_index"), bool)
+    )
+    # Only apply ordinal matching when both APIs expose the same complete,
+    # zero-based adapter list. Avoid assigning the wrong model name if GGML
+    # filtered an unsupported physical device.
+    if indices != list(range(len(vulkan_devices))) or len(physical_names) != len(vulkan_devices):
+        return
+    for item in vulkan_devices:
+        index = int(item["backend_index"])
+        physical_name = str(physical_names[index] or "").strip()
+        if not physical_name:
+            continue
+        item["backend_device_name"] = item.get("name")
+        item["name"] = physical_name
+        item["description"] = physical_name
+        vendor = _classify_vendor(physical_name, physical_name)
+        integrated = _is_integrated_device(physical_name, physical_name)
+        item["vendor"] = vendor
+        item["integrated"] = integrated
+        item["device_class"] = _classify_device_class(
+            "vulkan", vendor, physical_name, physical_name, integrated,
+        )
 
 
 def _ggml_backend_devices(lib_dir: Path) -> tuple[list[dict[str, Any]], list[str]]:
@@ -369,6 +503,14 @@ def _ggml_backend_devices(lib_dir: Path) -> tuple[list[dict[str, Any]], list[str
                 stable_id=stable_id,
                 source="ggml-backend-api",
             ))
+        needs_vulkan_names = any(
+            item.get("backend") == "vulkan"
+            and re.fullmatch(r"vulkan\s*\d*", str(item.get("name") or ""), re.IGNORECASE)
+            and str(item.get("description") or "").strip().casefold() in {"", "vulkan", "ggml vulkan"}
+            for item in devices
+        )
+        if needs_vulkan_names:
+            _apply_vulkan_physical_names(devices, _vulkan_physical_device_names())
         return devices, errors
     except (AttributeError, OSError, TypeError, ValueError) as exc:
         errors.append(f"GGML device enumeration failed: {exc}")
@@ -398,11 +540,13 @@ def _deduplicate_devices(devices: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def _recommended_device(devices: list[dict[str, Any]]) -> dict[str, Any] | None:
     """Prefer external GPUs, then CPU-only, then integrated graphics.
 
-    NVIDIA/AMD GPUs, discrete Intel Arc boards, and other non-integrated
-    accelerators form the first tier. CPU-only is deliberately preferred over
-    integrated graphics (for example Intel UHD). Free and total device memory
-    rank devices only within the external-GPU tier. Devices reporting zero
-    free memory are skipped; unknown readings remain eligible as a fallback.
+    Known dedicated NVIDIA/AMD GPUs and discrete Intel Arc boards form the
+    first tier. CPU-only is second. Integrated graphics such as Intel UHD are
+    third, and other/unclassified Vulkan adapters are fourth. Memory values
+    rank devices only within the dedicated-GPU tier, so shared system memory
+    cannot move an integrated or unknown Vulkan adapter ahead of the CPU.
+    Devices reporting zero free memory are skipped; unknown readings remain
+    eligible as a fallback.
     """
     gpu_devices = [
         device for device in devices

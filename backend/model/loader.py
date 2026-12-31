@@ -323,11 +323,26 @@ def build_model_kwargs(
         "INVENLENS_COMPUTE_DEVICE_BACKEND", ""
     ).strip().casefold()
     if selected_backend == "cpu":
+        model_kwargs["n_gpu_layers"] = 0
         model_kwargs["n_threads_batch"] = N_THREADS_BATCH
         # CPU-only means every compute path stays on the host. Do not rely on
         # llama.cpp defaults or user GPU-offload preferences in this mode.
         model_kwargs["offload_kqv"] = False
         model_kwargs["op_offload"] = False
+    elif selected_backend in {"cuda", "vulkan"}:
+        raw_index = os.environ.get("INVENLENS_COMPUTE_DEVICE_INDEX", "").strip()
+        try:
+            main_gpu = int(raw_index)
+        except ValueError as exc:
+            raise ValueError(
+                "The selected application GPU has no valid llama.cpp device index."
+            ) from exc
+        if main_gpu < 0:
+            raise ValueError("The selected application GPU index cannot be negative.")
+        # Only the selected backend is exposed at startup, and main_gpu pins
+        # chat to the exact device chosen in the desktop selector.
+        model_kwargs["main_gpu"] = main_gpu
+        model_kwargs["split_mode"] = getattr(llama_cpp, "LLAMA_SPLIT_MODE_NONE", 0)
 
     return model_kwargs
 

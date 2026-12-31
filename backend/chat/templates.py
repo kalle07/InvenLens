@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import ast
-import ctypes
-import importlib
 import inspect
+from dataclasses import dataclass
 import re
 from typing import TYPE_CHECKING, Any
 
@@ -193,107 +192,172 @@ def extract_system_prompt_from_template(template: object) -> str:
     )
 
 
-def _native_chat_template_api() -> tuple[Any, type]:
-    """Return llama.cpp's native C chat-template function and message struct.
+@dataclass(frozen=True)
+class RenderedChatPrompt:
+    """Prompt and tokenizer options emitted by the selected chat handler."""
 
-    llama-cpp-python does not expose ``Llama.apply_chat_template()`` as a
-    public Llama method. The supported rendering API is the low-level
-    ``llama_chat_apply_template`` function exported by its generated bindings.
-    """
-    try:
-        bindings = importlib.import_module("llama_cpp.llama_cpp")
-    except Exception as exc:
-        raise RuntimeError(
-            "The installed llama-cpp-python package does not expose its native "
-            "llama_cpp.llama_cpp bindings module."
-        ) from exc
-
-    apply_template = getattr(bindings, "llama_chat_apply_template", None)
-    message_type = getattr(bindings, "llama_chat_message", None)
-    if not callable(apply_template) or not isinstance(message_type, type):
-        raise RuntimeError(
-            "The installed llama-cpp-python bindings do not expose the native "
-            "llama_chat_apply_template C API and llama_chat_message structure. "
-            "Exact GGUF template rendering is unavailable in this build."
-        )
-    return apply_template, message_type
+    prompt: Any
+    completion_options: dict[str, Any]
 
 
-def _render_native_chat_template(
-    template: str,
+class _ChatPromptCaptured(BaseException):
+    """Internal signal used to stop a chat handler after prompt formatting."""
+
+    def __init__(self, prompt: Any, completion_options: dict[str, Any]) -> None:
+        super().__init__("Chat prompt captured")
+        self.result = RenderedChatPrompt(prompt, completion_options)
+
+
+class _ChatCompletionCaptureProxy:
+    """Delegate model operations while intercepting the handler's completion call."""
+
+    def __init__(self, model: Llama) -> None:
+        self._model = model
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._model, name)
+
+    def create_completion(self, *args: Any, **kwargs: Any) -> Any:
+        prompt = kwargs.get("prompt")
+        if prompt is None and args:
+            prompt = args[0]
+        if prompt is None:
+            raise RuntimeError(
+                "The selected llama-cpp-python chat handler called create_completion "
+                "without exposing its formatted prompt."
+            )
+        raise _ChatPromptCaptured(prompt, dict(kwargs))
+
+
+def _render_chat_prompt_with_handler(
+    model: Llama,
     messages: list[dict[str, Any]],
     *,
-    add_generation_prompt: bool = True,
-) -> str:
-    """Render messages through llama.cpp's own native chat-template API."""
-    apply_template, message_type = _native_chat_template_api()
-    native_messages = []
-    for index, message in enumerate(messages):
-        role = message.get("role")
-        content = message.get("content")
-        if not isinstance(role, str) or not role:
-            raise ValueError(f"messages[{index}].role must be a non-empty string.")
-        if content is None:
-            content = ""
-        if not isinstance(content, str):
-            raise ValueError(
-                f"messages[{index}].content must be text for native template rendering."
-            )
-        if message.get("tool_calls") or message.get("function_call"):
-            raise RuntimeError(
-                "The native llama_chat_apply_template C API accepts role/content "
-                "messages only; it cannot render assistant tool-call metadata."
-            )
-        native_messages.append(
-            message_type(role=role.encode("utf-8"), content=content.encode("utf-8"))
-        )
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: str | dict[str, Any] | None = None,
+    parallel_tool_calls: bool | None = None,
+) -> RenderedChatPrompt:
+    """Capture the exact prompt selected by ``create_chat_completion``.
 
-    if not native_messages:
+    llama-cpp-python supports two selection modes. An explicitly supplied
+    ``chat_handler`` is stored on the model and can be called directly. When
+    that attribute is unset, some releases resolve the handler dynamically
+    from ``chat_format`` and GGUF metadata inside ``Llama.create_chat_completion``.
+    In that case invoke the public method itself with a proxy as ``self``.
+
+    The proxy delegates model operations but intercepts ``create_completion``
+    immediately before generation. This follows llama-cpp-python's own handler
+    selection logic without generating tokens or temporarily monkey-patching
+    the live model (which would be unsafe during concurrent requests).
+    """
+    if not messages:
         raise ValueError("At least one chat message is required for template rendering.")
 
-    message_array_type = message_type * len(native_messages)
-    message_array = message_array_type(*native_messages)
-    template_bytes = template.encode("utf-8")
-    # Allocate from input size so ordinary long conversations render in one
-    # pass. If llama.cpp reports a larger required size, resize and retry.
-    capacity = max(
-        4096,
-        len(template_bytes) * 2
-        + sum(
-            len(message.get("role", "").encode("utf-8"))
-            + len((message.get("content") or "").encode("utf-8"))
-            for message in messages
-        ) * 4
-        + 4096,
-    )
-    while True:
-        output = ctypes.create_string_buffer(capacity)
-        rendered_length = apply_template(
-            template_bytes,
-            message_array,
-            len(native_messages),
-            bool(add_generation_prompt),
-            output,
-            capacity,
-        )
-        rendered_length = int(rendered_length)
-        if rendered_length < 0:
-            raise RuntimeError(
-                f"llama_chat_apply_template failed with native error {rendered_length}."
-            )
-        if rendered_length >= capacity:
-            capacity = rendered_length + 1
-            continue
+    proxy = _ChatCompletionCaptureProxy(model)
+    handler = getattr(model, "chat_handler", None)
+    if callable(handler):
+        # An explicit handler is already the exact handler generation uses.
         try:
-            return bytes(output.raw[:rendered_length]).decode("utf-8")
-        except UnicodeDecodeError as exc:
+            parameters = inspect.signature(handler).parameters
+        except (TypeError, ValueError) as exc:
             raise RuntimeError(
-                "llama_chat_apply_template returned invalid UTF-8 output."
+                "Cannot inspect the explicitly selected llama-cpp-python chat handler."
             ) from exc
+        accepts_extra = any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        )
+        handler_kwargs: dict[str, Any] = {"messages": messages}
+        optional_arguments = {
+            "functions": None,
+            "function_call": None,
+            "tools": tools,
+            "tool_choice": tool_choice,
+            "parallel_tool_calls": parallel_tool_calls,
+        }
+        for name, value in optional_arguments.items():
+            if name in parameters or accepts_extra:
+                handler_kwargs[name] = value
+            elif value is not None:
+                raise RuntimeError(
+                    f"The selected chat handler does not support '{name}'; "
+                    "prompt tokenization cannot safely mirror generation."
+                )
+        if "stream" in parameters or accepts_extra:
+            handler_kwargs["stream"] = False
+        try:
+            handler(proxy, **handler_kwargs)
+        except _ChatPromptCaptured as captured:
+            return captured.result
+        raise RuntimeError(
+            "The explicitly selected chat handler did not call create_completion "
+            "with a formatted prompt, so exact pre-generation token counting is unavailable."
+        )
+
+    bound_method = getattr(model, "create_chat_completion", None)
+    unbound_method = getattr(bound_method, "__func__", None)
+    if not callable(unbound_method):
+        # Accommodate model wrappers that expose the class descriptor rather
+        # than a conventional bound Python method. The method must still be
+        # callable with our delegating proxy as its instance.
+        unbound_method = getattr(type(model), "create_chat_completion", None)
+    if not callable(unbound_method):
+        raise RuntimeError(
+            "The loaded llama-cpp-python model does not expose a callable "
+            "create_chat_completion method; its automatic chat-handler "
+            "selection cannot be reused for prompt tokenization."
+        )
+
+    try:
+        parameters = inspect.signature(bound_method).parameters
+    except (TypeError, ValueError):
+        try:
+            parameters = inspect.signature(unbound_method).parameters
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(
+                "Cannot inspect llama-cpp-python's create_chat_completion method."
+            ) from exc
+
+    accepts_extra = any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+    call_kwargs: dict[str, Any] = {"messages": messages}
+    if "stream" in parameters or accepts_extra:
+        call_kwargs["stream"] = False
+
+    optional_arguments = {
+        "tools": tools,
+        "tool_choice": tool_choice,
+        "parallel_tool_calls": parallel_tool_calls,
+    }
+    for name, value in optional_arguments.items():
+        if value is None:
+            continue
+        if name in parameters or accepts_extra:
+            call_kwargs[name] = value
+        else:
+            raise RuntimeError(
+                f"The installed llama-cpp-python create_chat_completion method "
+                f"does not support '{name}'; exact prompt tokenization cannot "
+                "safely mirror generation."
+            )
+
+    try:
+        # Calling the unbound public method is important: it performs exactly
+        # the same metadata/chat-format handler selection as normal generation.
+        unbound_method(proxy, **call_kwargs)
+    except _ChatPromptCaptured as captured:
+        return captured.result
+    raise RuntimeError(
+        "llama-cpp-python's selected chat handler did not call create_completion "
+        "with a formatted prompt, so exact pre-generation token counting is "
+        "unavailable for this handler."
+    )
 
 
 def validate_embedded_chat_template(model: Llama) -> set[str]:
-    """Validate GGUF template rendering through llama.cpp's native C API."""
+    """Validate the embedded GGUF template through the selected chat handler."""
     metadata = getattr(model, "metadata", None)
     if not isinstance(metadata, dict):
         raise RuntimeError(
@@ -310,26 +374,42 @@ def validate_embedded_chat_template(model: Llama) -> set[str]:
         )
 
     try:
-        validation_prompt = _render_native_chat_template(
-            template,
+        captured = _render_chat_prompt_with_handler(
+            model,
             [
                 {"role": "system", "content": ""},
                 {"role": "user", "content": "Context-budget validation."},
             ],
-            add_generation_prompt=True,
         )
-        if not isinstance(validation_prompt, str):
-            raise TypeError("The native template renderer did not return text.")
-        model.tokenize(validation_prompt.encode("utf-8"), add_bos=False, special=True)
+        prompt = captured.prompt
+        if isinstance(prompt, str):
+            model.tokenize(
+                prompt.encode("utf-8"),
+                add_bos=bool(captured.completion_options.get("add_bos", True)),
+                special=bool(captured.completion_options.get("special", True)),
+            )
+        elif isinstance(prompt, (list, tuple)) and all(
+            isinstance(token, int) for token in prompt
+        ):
+            # Some multimodal handlers prepare token IDs directly instead of
+            # returning a textual prompt. The selected handler has already
+            # performed its own prompt preparation in this case.
+            if not prompt:
+                raise ValueError("The selected chat handler produced an empty token prompt.")
+        else:
+            raise TypeError(
+                "The selected chat handler returned an unsupported prompt type: "
+                f"{type(prompt).__name__}."
+            )
     except Exception as exc:
         raise RuntimeError(
             "The embedded GGUF chat template cannot be rendered and tokenized "
-            f"through llama.cpp's native API: {type(exc).__name__}: {exc}"
+            f"through llama-cpp-python's selected chat handler: {type(exc).__name__}: {exc}"
         ) from exc
 
     print("Chat template: GGUF embedded tokenizer.chat_template")
-    print("Template application: llama.cpp native llama_chat_apply_template C API")
-    print("Context budgeting: native template rendering + loaded model tokenizer")
+    print("Template application: llama-cpp-python create_chat_completion handler selection")
+    print("Context budgeting: selected handler + loaded model tokenizer")
 
     try:
         parameters = set(inspect.signature(model.create_chat_completion).parameters)

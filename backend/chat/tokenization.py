@@ -1,10 +1,10 @@
-"""Native GGUF-template token counting and generation-budget helpers."""
+"""Selected llama-cpp-python chat-handler token counting and budget helpers."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from .templates import _render_native_chat_template
+from .templates import _render_chat_prompt_with_handler
 
 if TYPE_CHECKING:
     from llama_cpp import Llama
@@ -51,43 +51,76 @@ def count_chat_prompt_tokens(
     parallel_tool_calls: bool | None = None,
     reasoning_prefix: str | None = None,
 ) -> int:
-    """Count the native GGUF-template prompt using llama.cpp and its tokenizer.
+    """Count the prompt produced by the model's selected chat handler.
 
-    llama_chat_apply_template receives role/content messages. It cannot accept
-    OpenAI tool schemas or assistant tool-call objects. Those requests are
-    handled by llama.cpp's normal generation path instead of being assigned a
-    fabricated pre-generation token count.
+    The model's public ``create_chat_completion`` method selects the same
+    metadata/chat-format handler used during generation. Its completion call is
+    intercepted before generation, then the resulting prompt is tokenized with
+    the model tokenizer and the handler's ``add_bos``/``special`` options.
     """
-    if tools or tool_choice not in (None, "auto") or parallel_tool_calls is not None:
-        raise RuntimeError(
-            "Exact pre-generation budgeting for OpenAI tool schemas is not "
-            "available through llama.cpp's native chat-template C API. "
-            "Tool-enabled API requests must be governed by llama.cpp's native "
-            "context handling; no approximate token count is used."
-        )
-    if any(message.get("tool_calls") or message.get("function_call") for message in messages):
-        raise RuntimeError(
-            "Exact pre-generation budgeting for assistant tool-call history is "
-            "not available through llama.cpp's native role/content template API. "
-            "No approximate token count is used."
-        )
-
     metadata = getattr(model, "metadata", None)
     template = metadata.get("tokenizer.chat_template") if isinstance(metadata, dict) else None
     if not isinstance(template, str) or not template.strip():
         raise RuntimeError("The loaded model has no accessible embedded chat template.")
 
     try:
-        rendered = _render_native_chat_template(
-            template, messages, add_generation_prompt=True
+        captured = _render_chat_prompt_with_handler(
+            model,
+            messages,
+            tools=tools,
+            tool_choice=tool_choice,
+            parallel_tool_calls=parallel_tool_calls,
+        )
+        prompt = captured.prompt
+        options = captured.completion_options
+        add_bos = bool(options.get("add_bos", True))
+        special = bool(options.get("special", True))
+
+        suffix = options.get("suffix")
+        if isinstance(prompt, str):
+            rendered = prompt + (suffix if isinstance(suffix, str) else "")
+            rendered += reasoning_prefix or ""
+            return len(
+                model.tokenize(
+                    rendered.encode("utf-8"),
+                    add_bos=add_bos,
+                    special=special,
+                )
+            )
+        if isinstance(prompt, (list, tuple)) and all(
+            isinstance(token, int) for token in prompt
+        ):
+            token_count = len(prompt)
+            if isinstance(suffix, (list, tuple)) and all(
+                isinstance(token, int) for token in suffix
+            ):
+                token_count += len(suffix)
+            elif isinstance(suffix, str) and suffix:
+                token_count += len(
+                    model.tokenize(
+                        suffix.encode("utf-8"),
+                        add_bos=False,
+                        special=special,
+                    )
+                )
+            if reasoning_prefix:
+                token_count += len(
+                    model.tokenize(
+                        reasoning_prefix.encode("utf-8"),
+                        add_bos=False,
+                        special=special,
+                    )
+                )
+            return token_count
+        raise TypeError(
+            "The selected chat handler returned an unsupported prompt type: "
+            f"{type(prompt).__name__}."
         )
     except Exception as exc:
         raise RuntimeError(
-            f"Could not render the loaded GGUF chat template through llama.cpp: {exc}"
+            "Could not render the chat prompt through llama-cpp-python's selected "
+            f"chat handler: {type(exc).__name__}: {exc}"
         ) from exc
-    if reasoning_prefix:
-        rendered += reasoning_prefix
-    return count_tokens(model, rendered, add_bos=False)
 
 
 def fit_generation_tokens(

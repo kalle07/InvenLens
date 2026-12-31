@@ -163,7 +163,10 @@ def knowledge_load_embedder(body: KnowledgeModelRequest, request: Request) -> di
             publish_load_progress({"stage": "lifecycle_locks_acquired"})
             if getattr(application.state, "load_status", "unloaded") in {"loading", "unloading"}:
                 raise HTTPException(status_code=409, detail="Wait for the Qwen model lifecycle operation to finish.")
-            load_kwargs = {"requested_gpu_layers": body.n_gpu_layers}
+            load_kwargs = {
+                "requested_gpu_layers": body.n_gpu_layers,
+                "device_id": body.device_id,
+            }
             if context:
                 load_kwargs["operation_progress"] = publish_load_progress
             if body.embedding_config is not None:
@@ -241,7 +244,10 @@ def knowledge_load_reranker(body: KnowledgeModelRequest, request: Request) -> di
             _knowledge_operation_check(context)
             if getattr(application.state, "load_status", "unloaded") in {"loading", "unloading"}:
                 raise HTTPException(status_code=409, detail="Wait for the Qwen model lifecycle operation to finish.")
-            kwargs = {"requested_gpu_layers": body.n_gpu_layers}
+            kwargs = {
+                "requested_gpu_layers": body.n_gpu_layers,
+                "device_id": body.device_id,
+            }
             if context:
                 kwargs.update({
                     "operation_check": lambda: _knowledge_operation_check(context),
