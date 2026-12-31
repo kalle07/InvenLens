@@ -313,6 +313,7 @@ class InvenLensDesktopApp:
         # Track every recurring Tk callback so shutdown can cancel callbacks
         # before destroying the Tcl interpreter.
         self._tk_closing = False
+        self._window_drag_origin: tuple[int, int, int, int] | None = None
         self._poll_server_after_id: str | None = None
         self._download_events_after_id: str | None = None
 
@@ -374,6 +375,7 @@ class InvenLensDesktopApp:
         self.root.resizable(False, False)
         self._configure_window()
         self._build_interface(ttk)
+        self._bind_window_drag()
         self._fit_window_to_content()
         self._refresh_model_availability(force=True)
         self._update_open_chat_button_state()
@@ -409,6 +411,70 @@ class InvenLensDesktopApp:
         x = max(0, (self.root.winfo_screenwidth() - WINDOW_WIDTH) // 2)
         y = max(0, (screen_height - height) // 2)
         self.root.geometry(f"{WINDOW_WIDTH}x{height}+{x}+{y}")
+
+    def _bind_window_drag(self) -> None:
+        """Allow dragging from passive window areas without intercepting controls."""
+        self.root.bind_all("<ButtonPress-1>", self._on_window_drag_start, add="+")
+        self.root.bind_all("<B1-Motion>", self._on_window_drag_motion, add="+")
+        self.root.bind_all("<ButtonRelease-1>", self._on_window_drag_end, add="+")
+
+    def _is_window_drag_excluded(self, widget: Any) -> bool:
+        """Return True for controls, links, popups, or widgets with click actions."""
+        excluded_classes = {
+            "Button", "TButton", "Checkbutton", "TCheckbutton",
+            "Radiobutton", "TRadiobutton", "Entry", "TEntry", "Text",
+            "Listbox", "TCombobox", "Combobox", "Spinbox", "TSpinbox",
+            "Scale", "TScale", "Scrollbar", "TScrollbar", "Menubutton",
+            "TMenubutton", "Menu", "Toplevel",
+        }
+        try:
+            # Combobox menus and other popup windows must never drag the main app.
+            if widget.winfo_toplevel() is not self.root:
+                return True
+            if str(widget.winfo_class()) in excluded_classes:
+                return True
+            cursor = str(widget.cget("cursor") or "").lower()
+            if cursor in {"hand", "hand1", "hand2", "hand3"}:
+                return True
+            # This also protects clickable labels/links that are not button widgets.
+            if widget.bind("<Button-1>"):
+                return True
+        except Exception:
+            # Unknown or destroyed widgets are safer to treat as non-draggable.
+            return True
+        return False
+
+    def _on_window_drag_start(self, event: Any) -> None:
+        """Remember the pointer and window origin for a drag from passive content."""
+        self._window_drag_origin = None
+        if self._tk_closing or self._is_window_drag_excluded(event.widget):
+            return
+        try:
+            self._window_drag_origin = (
+                int(event.x_root),
+                int(event.y_root),
+                int(self.root.winfo_x()),
+                int(self.root.winfo_y()),
+            )
+        except (AttributeError, TypeError, ValueError, self.tk.TclError):
+            self._window_drag_origin = None
+
+    def _on_window_drag_motion(self, event: Any) -> None:
+        """Move the native decorated window while the left button is held."""
+        origin = self._window_drag_origin
+        if origin is None or self._tk_closing:
+            return
+        pointer_x, pointer_y, window_x, window_y = origin
+        new_x = window_x + int(event.x_root) - pointer_x
+        new_y = window_y + int(event.y_root) - pointer_y
+        try:
+            self.root.geometry(f"+{new_x}+{new_y}")
+        except (AttributeError, TypeError, ValueError, self.tk.TclError):
+            self._window_drag_origin = None
+
+    def _on_window_drag_end(self, _event: Any) -> None:
+        """End a window drag after the left mouse button is released."""
+        self._window_drag_origin = None
 
     def _build_interface(self, ttk: Any) -> None:
         """Build the dark Tkinter control window and optional model downloader."""
@@ -867,10 +933,11 @@ class InvenLensDesktopApp:
             self.compute_device_preference.get("device_id")
             if isinstance(self.compute_device_preference, dict) else None
         )
-        # External/dedicated GPUs first, CPU-only second, integrated GPUs last.
-        priority_rank = {"discrete": 0, "other": 0, "cpu": 1, "integrated": 2}
+        # Order by device class, never by shared-memory size across tiers:
+        # dedicated GPU, CPU-only, integrated GPU, then other Vulkan adapters.
+        priority_rank = {"discrete": 0, "cpu": 1, "integrated": 2, "other": 3}
         devices.sort(key=lambda device: (
-            priority_rank.get(str(device.get("device_class") or "other"), 0),
+            priority_rank.get(str(device.get("device_class") or "other"), 3),
             device.get("device_id") != recommended_id,
             device.get("device_id") != preferred_id,
             -(device.get("free_memory_bytes") or 0),
@@ -1903,6 +1970,8 @@ def _run_startup_device_probe(runtime_temp_dir: Path) -> dict[str, Any]:
         "INVENLENS_COMPUTE_DEVICE_FREE_MEMORY_MIB",
         "INVENLENS_COMPUTE_DEVICE_TOTAL_MEMORY_MIB",
         "INVENLENS_COMPUTE_DEVICE_USE_SYSTEM_RAM_BUDGET",
+        "INVENLENS_LLAMA_ACCELERATOR_BACKEND",
+        "INVENLENS_AVAILABLE_COMPUTE_DEVICES",
         "INVENLENS_FORCE_KNOWLEDGE_CPU",
         "INVENLENS_FORCE_KNOWLEDGE_GPU",
     ):
@@ -2067,7 +2136,9 @@ def main() -> None:
         selected_device, selection_source = resolve_startup_device(
             device_inventory, preference
         )
-        activation = apply_device_environment(selected_device)
+        activation = apply_device_environment(
+            selected_device, device_inventory=device_inventory
+        )
         _log_startup_device_inventory(device_inventory)
         print(
             "Active compute device:",

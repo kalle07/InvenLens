@@ -44,6 +44,7 @@ DISPLAY_NAME = "InvenLens"
 APP_ICON = ROOT / "frontend" / "static" / "icons" / "invenlens.ico"
 VERSION_FILE = ROOT / "VERSION"
 INSTALLER_SCRIPT = ROOT / "installer" / "InvenLens.iss"
+LICENSE_FILE = ROOT / "LICENSE-AGPL-3.0.txt"
 
 # Uvicorn imports these modules by name when selecting its runtime loop,
 # HTTP/WebSocket implementation, and lifespan handler.
@@ -346,6 +347,11 @@ def compile_installer(version: str) -> Path:
     """Compile the standard Windows installer using Inno Setup 7 or 6."""
     if not INSTALLER_SCRIPT.is_file():
         raise SystemExit(f"Inno Setup script not found: {INSTALLER_SCRIPT}")
+    if not LICENSE_FILE.is_file():
+        raise SystemExit(
+            "Required installer licence file not found: "
+            f"{LICENSE_FILE}. Place LICENSE-AGPL-3.0.txt next to run.py."
+        )
     compiler = find_inno_compiler()
     if compiler is None:
         raise SystemExit(
