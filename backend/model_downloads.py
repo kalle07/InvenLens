@@ -4,12 +4,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import logging
 import os
 from pathlib import Path
+import shutil
+import subprocess
+import tempfile
 import threading
-from typing import Callable
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+import time
+from typing import BinaryIO, Callable
+from urllib.parse import urlsplit
 
 from .model_paths import KNOWLEDGE_MODELS_DIR, LLM_MODELS_DIR
 
@@ -87,6 +91,259 @@ SUGGESTED_MODELS: dict[str, SuggestedModel] = {
 }
 
 ProgressCallback = Callable[[int, int], None]
+ProcessCallback = Callable[[subprocess.Popen[str] | None], None]
+PhaseCallback = Callable[[str], None]
+_IS_WINDOWS = os.name == "nt"
+
+_CURL_METADATA_MARKER = "__INVENLENS_CURL_META__"
+_DOWNLOAD_POLL_INTERVAL_SECONDS = 0.20
+
+
+def find_system_curl() -> str | None:
+    """Find the operating system curl executable without bundling another copy."""
+    # Prefer Windows' own curl.exe so the transfer uses the same Schannel and
+    # Windows certificate store as the built-in curl used in PowerShell. A
+    # reduced PyInstaller PATH must not make us silently choose another curl
+    # shipped by Git or a development environment first.
+    if _IS_WINDOWS:
+        system_root = os.environ.get("SystemRoot") or os.environ.get("WINDIR")
+        if system_root:
+            candidate = Path(system_root) / "System32" / "curl.exe"
+            if candidate.is_file():
+                return str(candidate)
+        candidates = ("curl.exe", "curl")
+    else:
+        candidates = ("curl", "curl.exe")
+
+    for candidate in candidates:
+        resolved = shutil.which(candidate)
+        if resolved:
+            return resolved
+    return None
+
+
+def _curl_command(
+    executable: str,
+    url: str,
+    destination: Path,
+) -> list[str]:
+    """Build a safe argument-vector for a verified HTTPS transfer."""
+    write_out = (
+        f"\n{_CURL_METADATA_MARKER}"
+        "%{http_code}\t%{size_download}\t%{url_effective}\t%{content_type}\n"
+    )
+    return [
+        executable,
+        "--location",
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--retry", "3",
+        "--retry-delay", "2",
+        "--connect-timeout", "30",
+        "--speed-limit", "1",
+        "--speed-time", "120",
+        "--proto", "=https",
+        "--proto-redir", "=https",
+        "--user-agent", "InvenLens/1.0 (local GGUF model downloader)",
+        "--header", "Accept: application/octet-stream",
+        "--output", str(destination),
+        "--write-out", write_out,
+        "--", url,
+    ]
+
+
+def _parse_curl_metadata(stdout: str) -> tuple[int | None, int | None, str | None, str | None]:
+    """Parse curl's final write-out record without exposing signed URL queries."""
+    marker_index = stdout.rfind(_CURL_METADATA_MARKER)
+    if marker_index < 0:
+        return None, None, None, None
+    record = stdout[marker_index + len(_CURL_METADATA_MARKER):].strip().split("\t", 3)
+    if len(record) != 4:
+        return None, None, None, None
+    try:
+        status = int(record[0]) if record[0] else None
+    except ValueError:
+        status = None
+    try:
+        downloaded = int(float(record[1])) if record[1] else None
+    except ValueError:
+        downloaded = None
+    try:
+        final_host = urlsplit(record[2]).hostname
+    except ValueError:
+        final_host = None
+    content_type = record[3].strip() or None
+    return status, downloaded, final_host, content_type
+
+
+def _read_curl_stderr(stream: BinaryIO) -> str:
+    """Read captured stderr after curl exits, returning a bounded diagnostic."""
+    try:
+        stream.seek(0)
+        raw = stream.read(32 * 1024)
+    except (OSError, AttributeError):
+        return ""
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", errors="replace").strip()
+    return str(raw).strip()
+
+
+def _terminate_process(process: subprocess.Popen[str]) -> None:
+    """Terminate curl during cancellation and ensure it cannot outlive the GUI."""
+    if process.poll() is not None:
+        return
+    try:
+        process.terminate()
+    except OSError:
+        pass
+    try:
+        process.wait(timeout=3)
+    except (subprocess.TimeoutExpired, OSError):
+        try:
+            process.kill()
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=3)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+
+
+def _run_curl_download(
+    model: SuggestedModel,
+    partial: Path,
+    *,
+    cancel_event: threading.Event,
+    progress_callback: ProgressCallback | None,
+    process_callback: ProcessCallback | None,
+    phase_callback: PhaseCallback | None,
+) -> tuple[int, int | None, str | None, str | None]:
+    """Run system curl and monitor the partial file for live progress."""
+    executable = find_system_curl()
+    if not executable:
+        if _IS_WINDOWS:
+            install_hint = "Install or enable Windows curl.exe (normally C:\\Windows\\System32\\curl.exe)."
+        else:
+            install_hint = "Install curl using your Linux distribution's package manager (for example: sudo apt install curl)."
+        raise RuntimeError(f"System curl was not found. {install_hint}")
+
+    source_host = urlsplit(model.download_url).hostname or "unknown host"
+    logging.getLogger("invenlens.downloads").info(
+        "Starting system curl for suggested model %s from %s. "
+        "HTTPS certificate verification and HTTPS-only redirects are enabled; retries=3.",
+        model.key, source_host,
+    )
+
+    command = _curl_command(executable, model.download_url, partial)
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    if phase_callback is not None:
+        phase_callback("connecting")
+    with tempfile.TemporaryFile(mode="w+b") as stderr_file:
+        try:
+            process = subprocess.Popen(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=stderr_file,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=creationflags,
+            )
+        except FileNotFoundError as exc:
+            raise RuntimeError(
+                f"System curl could not be started ({executable!r}). "
+                "Check that curl is installed and executable."
+            ) from exc
+        except OSError as exc:
+            raise RuntimeError(f"Could not start system curl: {type(exc).__name__}: {exc}") from exc
+
+        try:
+            if process_callback is not None:
+                process_callback(process)
+            if phase_callback is not None:
+                phase_callback("downloading")
+            if cancel_event.is_set():
+                _terminate_process(process)
+                raise DownloadCancelledError("Download cancelled before the transfer started.")
+
+            last_reported_size = -1
+            if progress_callback is not None:
+                progress_callback(0, model.estimated_size_bytes)
+            while process.poll() is None:
+                if cancel_event.is_set():
+                    _terminate_process(process)
+                    raise DownloadCancelledError("Download cancelled.")
+                try:
+                    downloaded = partial.stat().st_size if partial.exists() else 0
+                except OSError:
+                    downloaded = 0
+                if progress_callback is not None and downloaded != last_reported_size:
+                    progress_callback(downloaded, model.estimated_size_bytes)
+                    last_reported_size = downloaded
+                time.sleep(_DOWNLOAD_POLL_INTERVAL_SECONDS)
+
+            stdout, _ = process.communicate(timeout=5)
+            stderr = _read_curl_stderr(stderr_file)
+            http_status, curl_downloaded, final_host, content_type = _parse_curl_metadata(stdout or "")
+            if cancel_event.is_set():
+                raise DownloadCancelledError("Download cancelled.")
+            if process.returncode != 0:
+                diagnostic = stderr or f"curl exited with code {process.returncode}."
+                status_text = f" HTTP status {http_status}." if http_status else ""
+                host_text = f" Final host: {final_host}." if final_host else ""
+                raise RuntimeError(
+                    f"curl could not download {model.filename}.{status_text}{host_text} "
+                    f"{diagnostic}"
+                )
+            if http_status is None or curl_downloaded is None:
+                raise RuntimeError(
+                    f"curl completed without verifiable HTTP/download metadata for {model.filename}. "
+                    "The file was not installed."
+                )
+            if not 200 <= http_status < 300:
+                raise RuntimeError(
+                    f"curl returned HTTP {http_status} while downloading {model.filename}. "
+                    f"Final host: {final_host or 'unknown'}. {stderr}".strip()
+                )
+            actual_size = partial.stat().st_size if partial.exists() else 0
+            if actual_size <= 0:
+                raise RuntimeError(
+                    f"curl reported success but did not create a download file for {model.filename}."
+                )
+            if curl_downloaded is not None and curl_downloaded != actual_size:
+                raise RuntimeError(
+                    f"curl reported {curl_downloaded:,} downloaded bytes but the partial file contains "
+                    f"{actual_size:,} bytes for {model.filename}."
+                )
+            if progress_callback is not None:
+                progress_callback(actual_size, actual_size)
+            if phase_callback is not None:
+                phase_callback("verifying")
+            logging.getLogger("invenlens.downloads").info(
+                "System curl completed %s: HTTP %s, %s bytes, final host %s, content type %s.",
+                model.key, http_status or "unknown", actual_size, final_host or "unknown",
+                content_type or "unknown",
+            )
+            return actual_size, http_status, final_host, content_type
+        finally:
+            if process.poll() is None:
+                _terminate_process(process)
+            # Drain/close the small --write-out pipe even on cancellation so
+            # no child pipe handle is left behind in the long-lived Tk process.
+            try:
+                process.communicate(timeout=1)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+            stdout_pipe = getattr(process, "stdout", None)
+            if stdout_pipe is not None:
+                try:
+                    stdout_pipe.close()
+                except OSError:
+                    pass
+            if process_callback is not None:
+                process_callback(None)
 
 
 class DownloadCancelledError(RuntimeError):
@@ -106,13 +363,16 @@ def download_suggested_model(
     *,
     cancel_event: threading.Event,
     progress_callback: ProgressCallback | None = None,
-    response_callback: Callable[[object | None], None] | None = None,
+    process_callback: ProcessCallback | None = None,
+    phase_callback: PhaseCallback | None = None,
 ) -> Path:
     """Download one GGUF to its model folder using a temporary partial file.
 
-    The final file is published atomically only after the transfer completes
-    and its GGUF magic header has been verified. Existing files are never
-    overwritten.
+    The transfer is performed by the system curl executable so Windows uses
+    Schannel/system trust and Linux uses its configured curl TLS backend. HTTPS
+    verification remains enabled for all redirects. The final file is published
+    atomically only after GGUF header and trusted full-file SHA-256 verification.
+    Existing files are never overwritten.
     """
     model = suggested_model(key)
     destination = model.destination
@@ -123,72 +383,32 @@ def download_suggested_model(
 
     partial = destination.with_name(destination.name + ".part")
     partial.unlink(missing_ok=True)
-    request = Request(
-        model.download_url,
-        headers={
-            "User-Agent": "InvenLens/1.0 (local GGUF model downloader)",
-            "Accept": "application/octet-stream",
-        },
-    )
-
-    response = None
     try:
         if cancel_event.is_set():
             raise DownloadCancelledError("Download cancelled before it started.")
 
-        try:
-            response = urlopen(request, timeout=30)
-        except (HTTPError, URLError, TimeoutError, OSError) as exc:
-            raise RuntimeError(f"Could not download {model.filename}: {exc}") from exc
-
-        if response_callback is not None:
-            response_callback(response)
-
-        header_length = response.headers.get("Content-Length")
-        try:
-            total_bytes = int(header_length) if header_length else model.estimated_size_bytes
-        except (TypeError, ValueError):
-            total_bytes = model.estimated_size_bytes
-        if total_bytes <= 0:
-            total_bytes = model.estimated_size_bytes
-
-        downloaded = 0
-        full_digest = hashlib.sha256()
-        if progress_callback is not None:
-            progress_callback(downloaded, total_bytes)
-
-        with partial.open("wb") as output:
-            while True:
-                if cancel_event.is_set():
-                    raise DownloadCancelledError("Download cancelled.")
-                try:
-                    chunk = response.read(1024 * 1024)
-                except (TimeoutError, OSError) as exc:
-                    if cancel_event.is_set():
-                        raise DownloadCancelledError("Download cancelled.") from exc
-                    raise RuntimeError(f"Connection interrupted while downloading {model.filename}: {exc}") from exc
-                if not chunk:
-                    break
-                output.write(chunk)
-                full_digest.update(chunk)
-                downloaded += len(chunk)
-                if progress_callback is not None:
-                    progress_callback(downloaded, total_bytes)
+        actual_size, _http_status, _final_host, _content_type = _run_curl_download(
+            model,
+            partial,
+            cancel_event=cancel_event,
+            progress_callback=progress_callback,
+            process_callback=process_callback,
+            phase_callback=phase_callback,
+        )
 
         if cancel_event.is_set():
             raise DownloadCancelledError("Download cancelled before finalizing the file.")
 
-        actual_size = partial.stat().st_size
-        if header_length:
-            try:
-                expected_size = int(header_length)
-            except ValueError:
-                expected_size = 0
-            if expected_size > 0 and actual_size != expected_size:
-                raise RuntimeError(
-                    f"Incomplete download for {model.filename}: "
-                    f"received {actual_size:,} of {expected_size:,} bytes."
-                )
+        full_digest = hashlib.sha256()
+        with partial.open("rb") as downloaded_file:
+            while True:
+                if cancel_event.is_set():
+                    raise DownloadCancelledError("Download cancelled during file verification.")
+                chunk = downloaded_file.read(4 * 1024 * 1024)
+                if not chunk:
+                    break
+                full_digest.update(chunk)
+
 
         with partial.open("rb") as downloaded_file:
             if downloaded_file.read(4) != b"GGUF":
@@ -212,19 +432,14 @@ def download_suggested_model(
             )
 
         if cancel_event.is_set():
-            raise DownloadCancelledError("Download cancelled before saving the model.")
+            raise DownloadCancelledError("Download cancelled before installing the verified model.")
+        if phase_callback is not None:
+            phase_callback("installing")
         if destination.exists():
             raise FileExistsError(f"The model appeared during download: {destination}")
         os.replace(partial, destination)
         return destination
     finally:
-        if response_callback is not None:
-            response_callback(None)
-        if response is not None:
-            try:
-                response.close()
-            except Exception:
-                pass
         try:
             partial.unlink(missing_ok=True)
         except OSError:
