@@ -314,16 +314,24 @@ class InvenLensDesktopApp:
         # before destroying the Tcl interpreter.
         self._tk_closing = False
         self._window_drag_origin: tuple[int, int, int, int] | None = None
+        self._desktop_scroll_canvas = None
+        self._desktop_scrollbar = None
+        self._desktop_scroll_content = None
+        self._desktop_scroll_window_id = None
         self._poll_server_after_id: str | None = None
         self._download_events_after_id: str | None = None
 
         self._download_events: queue.Queue[tuple[Any, ...]] = queue.Queue()
         self._download_cancel_event = threading.Event()
-        self._download_response_lock = threading.RLock()
-        self._download_responses: dict[str, Any] = {}
+        self._download_process_lock = threading.RLock()
+        self._download_processes: dict[str, subprocess.Popen[str]] = {}
+        # A single coordinator serializes selected model downloads. It owns
+        # exactly one active curl process and advances after each model has
+        # either completed verification or failed.
         self._download_threads: dict[str, threading.Thread] = {}
         self._download_active = False
         self._download_session_keys: list[str] = []
+        self._download_current_key: str | None = None
         self._download_started_at = 0.0
         self._download_states: dict[str, dict[str, Any]] = {}
         self._post_download_model_restore_active = False
@@ -376,6 +384,7 @@ class InvenLensDesktopApp:
         self._configure_window()
         self._build_interface(ttk)
         self._bind_window_drag()
+        self._bind_desktop_scroll_events()
         self._fit_window_to_content()
         self._refresh_model_availability(force=True)
         self._update_open_chat_button_state()
@@ -396,27 +405,123 @@ class InvenLensDesktopApp:
         self.root.geometry(f"{WINDOW_WIDTH}x{WINDOW_HEIGHT}+{x}+{y}")
 
     def _fit_window_to_content(self) -> None:
-        """Expand the fixed-size control window when the device selector needs room."""
+        """Use available screen space and let the content viewport scroll vertically."""
         try:
             self.root.update_idletasks()
-            requested_height = int(self.root.winfo_reqheight())
+            content = self._desktop_scroll_content
+            requested_content_height = int(
+                content.winfo_reqheight() if content is not None
+                else self.root.winfo_reqheight()
+            )
+            screen_width = int(self.root.winfo_screenwidth())
             screen_height = int(self.root.winfo_screenheight())
-        except (self.tk.TclError, TypeError, ValueError):
+        except (self.tk.TclError, TypeError, ValueError, AttributeError):
             return
-        if requested_height <= WINDOW_HEIGHT or screen_height <= WINDOW_HEIGHT + 48:
-            return
-        height = min(requested_height, screen_height - 48)
-        if height <= WINDOW_HEIGHT:
-            return
-        x = max(0, (self.root.winfo_screenwidth() - WINDOW_WIDTH) // 2)
+
+        # Keep a small margin for the taskbar/window decorations. On compact
+        # displays the canvas takes the remaining height and exposes a scrollbar.
+        available_width = max(320, screen_width - 40)
+        available_height = max(320, screen_height - 72)
+        width = min(WINDOW_WIDTH, available_width)
+        requested_height = max(WINDOW_HEIGHT, requested_content_height + 56)
+        height = min(requested_height, available_height)
+        x = max(0, (screen_width - width) // 2)
         y = max(0, (screen_height - height) // 2)
-        self.root.geometry(f"{WINDOW_WIDTH}x{height}+{x}+{y}")
+        self.root.geometry(f"{width}x{height}+{x}+{y}")
 
     def _bind_window_drag(self) -> None:
         """Allow dragging from passive window areas without intercepting controls."""
         self.root.bind_all("<ButtonPress-1>", self._on_window_drag_start, add="+")
         self.root.bind_all("<B1-Motion>", self._on_window_drag_motion, add="+")
         self.root.bind_all("<ButtonRelease-1>", self._on_window_drag_end, add="+")
+
+    def _bind_desktop_scroll_events(self) -> None:
+        """Enable mouse-wheel scrolling over the launcher content on all platforms."""
+        self.root.bind_all("<MouseWheel>", self._on_desktop_mousewheel, add="+")
+        # X11 emits Button-4/Button-5 instead of MouseWheel.
+        self.root.bind_all("<Button-4>", self._on_desktop_mousewheel, add="+")
+        self.root.bind_all("<Button-5>", self._on_desktop_mousewheel, add="+")
+
+    def _on_desktop_content_configure(self, _event: Any = None) -> None:
+        """Refresh the canvas extent and show its scrollbar only when needed."""
+        canvas = self._desktop_scroll_canvas
+        scrollbar = self._desktop_scrollbar
+        if canvas is None or scrollbar is None:
+            return
+        try:
+            bounds = canvas.bbox("all")
+            if bounds:
+                canvas.configure(scrollregion=bounds)
+                content_height = max(0, int(bounds[3]) - int(bounds[1]))
+            else:
+                content_height = 0
+            viewport_height = max(1, int(canvas.winfo_height()))
+            needs_scroll = content_height > viewport_height + 2
+            is_visible = bool(scrollbar.winfo_ismapped())
+            if needs_scroll and not is_visible:
+                scrollbar.grid()
+            elif not needs_scroll and is_visible:
+                scrollbar.grid_remove()
+                canvas.yview_moveto(0.0)
+        except (self.tk.TclError, AttributeError, TypeError, ValueError):
+            return
+
+    def _on_desktop_canvas_configure(self, event: Any) -> None:
+        """Keep the embedded frame at viewport width and recalculate scroll range."""
+        canvas = self._desktop_scroll_canvas
+        window_id = self._desktop_scroll_window_id
+        if canvas is None or window_id is None:
+            return
+        try:
+            canvas.itemconfigure(window_id, width=max(1, int(event.width)))
+            self._on_desktop_content_configure()
+        except (self.tk.TclError, AttributeError, TypeError, ValueError):
+            return
+
+    @staticmethod
+    def _widget_is_inside(widget: Any, ancestor: Any) -> bool:
+        """Return whether a Tk widget is the supplied container or its descendant."""
+        current = widget
+        while current is not None:
+            if current is ancestor:
+                return True
+            current = getattr(current, "master", None)
+        return False
+
+    def _on_desktop_mousewheel(self, event: Any) -> str | None:
+        """Scroll launcher content with Windows/macOS wheel or Linux X11 events."""
+        canvas = self._desktop_scroll_canvas
+        content = self._desktop_scroll_content
+        if canvas is None or content is None or self._tk_closing:
+            return None
+        try:
+            widget = event.widget
+            # Do not steal wheel events from popups or the scrollbar itself.
+            if widget.winfo_toplevel() is not self.root:
+                return None
+            if not self._widget_is_inside(widget, content):
+                return None
+            if str(widget.winfo_class()) in {"Scrollbar", "TScrollbar"}:
+                return None
+            number = getattr(event, "num", None)
+            if number == 4:
+                units = -3
+            elif number == 5:
+                units = 3
+            else:
+                delta = int(getattr(event, "delta", 0) or 0)
+                if not delta:
+                    return None
+                if abs(delta) >= 120:
+                    units = int(-delta / 120)
+                else:
+                    units = -1 if delta > 0 else 1
+            if units:
+                canvas.yview_scroll(units, "units")
+                return "break"
+        except (self.tk.TclError, AttributeError, TypeError, ValueError):
+            return None
+        return None
 
     def _is_window_drag_excluded(self, widget: Any) -> bool:
         """Return True for controls, links, popups, or widgets with click actions."""
@@ -569,6 +674,18 @@ class InvenLensDesktopApp:
             bordercolor=COLORS["border"], lightcolor=COLORS["accent"],
             darkcolor=COLORS["accent"], thickness=7,
         )
+        style.configure(
+            "Launcher.Vertical.TScrollbar",
+            background=COLORS["panel_alt"],
+            troughcolor=COLORS["window"],
+            bordercolor=COLORS["border"],
+            arrowcolor=COLORS["muted"],
+            relief="flat",
+        )
+        style.map(
+            "Launcher.Vertical.TScrollbar",
+            background=[("active", COLORS["accent"])],
+        )
         # The device selector uses an explicit dark style. ttk's default
         # Combobox field and its native Listbox popdown otherwise remain light
         # on some Windows themes even when the surrounding window is dark.
@@ -616,9 +733,43 @@ class InvenLensDesktopApp:
         self.root.option_add("*Listbox.highlightColor", COLORS["accent"])
         self.root.option_add("*Listbox.borderWidth", 0)
 
-        outer = ttk.Frame(self.root, style="Window.TFrame", padding=(20, 16, 20, 14))
-        outer.pack(fill="both", expand=True)
+        viewport = ttk.Frame(self.root, style="Window.TFrame")
+        viewport.pack(fill="both", expand=True)
+        viewport.rowconfigure(0, weight=1)
+        viewport.columnconfigure(0, weight=1)
+
+        scroll_canvas = self.tk.Canvas(
+            viewport,
+            background=COLORS["window"],
+            borderwidth=0,
+            highlightthickness=0,
+            yscrollincrement=24,
+        )
+        scroll_canvas.grid(row=0, column=0, sticky="nsew")
+        scroll_bar = ttk.Scrollbar(
+            viewport,
+            orient="vertical",
+            command=scroll_canvas.yview,
+            style="Launcher.Vertical.TScrollbar",
+        )
+        scroll_bar.grid(row=0, column=1, sticky="ns")
+        scroll_bar.grid_remove()
+        scroll_canvas.configure(yscrollcommand=scroll_bar.set)
+
+        outer = ttk.Frame(
+            scroll_canvas,
+            style="Window.TFrame",
+            padding=(20, 16, 20, 14),
+        )
         outer.columnconfigure(1, weight=1)
+        self._desktop_scroll_canvas = scroll_canvas
+        self._desktop_scrollbar = scroll_bar
+        self._desktop_scroll_content = outer
+        self._desktop_scroll_window_id = scroll_canvas.create_window(
+            (0, 0), window=outer, anchor="nw"
+        )
+        outer.bind("<Configure>", self._on_desktop_content_configure, add="+")
+        scroll_canvas.bind("<Configure>", self._on_desktop_canvas_configure, add="+")
 
         if self._tk_logo_image is not None:
             logo = ttk.Label(outer, image=self._tk_logo_image, style="Window.TLabel")
@@ -860,10 +1011,16 @@ class InvenLensDesktopApp:
                 style="Model.Horizontal.TProgressbar",
             )
             progress.grid(row=2, column=0, columnspan=5, sticky="ew", pady=(4, 0))
+            detail = ttk.Label(
+                card, text="", style="ModelInfo.TLabel",
+                wraplength=520, justify="left",
+            )
+            detail.grid(row=3, column=0, columnspan=5, sticky="w", pady=(3, 0))
 
             self.download_controls[key] = {
                 "button": button,
                 "progress": progress,
+                "detail": detail,
             }
 
         total_card = ttk.Frame(outer, style="Card.TFrame", padding=(12, 8, 12, 9))
@@ -1180,6 +1337,9 @@ class InvenLensDesktopApp:
                 control = self.download_controls[key]
                 control["progress"].configure(value=1000)
                 control["button"].configure(text="Available")
+                control["detail"].configure(
+                    text="Model file is already available.", foreground=COLORS["success"]
+                )
                 control["button"].state(["disabled"])
             elif key not in self._download_session_keys or not self._download_active:
                 self._available_model_locations.pop(key, None)
@@ -1189,6 +1349,8 @@ class InvenLensDesktopApp:
                     control["button"].configure(text="Retry download")
                 else:
                     control["button"].configure(text="Download")
+                    if state.get("status") not in {"cancelled", "queued", "downloading"}:
+                        control["detail"].configure(text="")
                 if (
                     not self._download_active
                     and not self._post_download_model_restore_active
@@ -1223,7 +1385,7 @@ class InvenLensDesktopApp:
         )
 
     def _start_downloads(self, model_keys: list[str]) -> None:
-        """Start one or more model downloads, each with its own progress worker."""
+        """Start a sequential queue of missing suggested GGUF files."""
         keys = [
             key for key in model_keys
             if key in SUGGESTED_MODELS and key not in self._available_model_locations
@@ -1239,36 +1401,144 @@ class InvenLensDesktopApp:
         self._download_cancel_event = threading.Event()
         self._download_active = True
         self._update_open_chat_button_state()
-        self._download_session_keys = keys
+        self._download_session_keys = list(keys)
+        self._download_current_key = None
         self._download_started_at = time.monotonic()
         self._download_threads = {}
 
-        for key in keys:
+        for index, key in enumerate(keys):
             model = suggested_model(key)
             self._download_states[key] = {
                 "downloaded": 0,
                 "total": model.estimated_size_bytes,
                 "status": "queued",
+                "last_progress_at": self._download_started_at,
+                "last_progress_bytes": 0,
             }
             control = self.download_controls[key]
             control["progress"].configure(value=0)
-            control["button"].configure(text="Downloading…")
+            control["button"].configure(text="Queued…" if index else "Preparing…")
+            control["detail"].configure(
+                text=(
+                    "Waiting for the previous model to finish…"
+                    if index else "Preparing system curl connection…"
+                ),
+                foreground=COLORS["muted"],
+            )
             control["button"].state(["disabled"])
 
         self.total_download_progress.configure(value=0)
-        self.total_download_label.configure(text="Starting downloads…")
+        self.total_download_label.configure(text=f"Preparing sequential download queue ({len(keys)} models)…")
         self.download_all_button.state(["disabled"])
         self.cancel_downloads_button.state(["!disabled"])
 
-        for key in keys:
-            worker = threading.Thread(
-                target=self._download_model_worker,
-                args=(key,),
-                name=f"invenlens-download-{key}",
-                daemon=True,
-            )
-            self._download_threads[key] = worker
+        worker = threading.Thread(
+            target=self._download_queue_worker,
+            args=(tuple(keys),),
+            name="invenlens-download-queue",
+            daemon=False,
+        )
+        self._download_threads = {"queue": worker}
+        try:
             worker.start()
+        except Exception as exc:
+            self._download_active = False
+            self._download_threads = {}
+            self._download_events.put((
+                "error", keys[0],
+                f"Could not start the download queue: {type(exc).__name__}: {exc}",
+            ))
+            self._update_download_buttons()
+
+    def _download_queue_worker(self, model_keys: tuple[str, ...]) -> None:
+        """Download selected models one at a time; continue after individual errors."""
+        logger = logging.getLogger("invenlens.desktop")
+        logger.info(
+            "Starting sequential suggested-model download queue (%d model(s)): %s",
+            len(model_keys), ", ".join(model_keys),
+        )
+        try:
+            for index, key in enumerate(model_keys):
+                if self._download_cancel_event.is_set() or self.exit_requested:
+                    for pending_key in model_keys[index:]:
+                        self._download_events.put((
+                            "cancelled", pending_key,
+                            "Cancelled before this model started.",
+                        ))
+                    break
+
+                logger.info(
+                    "Starting suggested model %d/%d in download queue: %s",
+                    index + 1, len(model_keys), key,
+                )
+                self._download_events.put(("started", key, index + 1, len(model_keys)))
+                self._download_model_worker(key)
+
+                # The current transfer has returned and released curl before
+                # the next item starts. Cancellation therefore cannot leave
+                # several queued child processes behind.
+                if self._download_cancel_event.is_set() or self.exit_requested:
+                    for pending_key in model_keys[index + 1:]:
+                        self._download_events.put((
+                            "cancelled", pending_key,
+                            "Cancelled before this model started.",
+                        ))
+                    break
+        except BaseException as exc:
+            logging.getLogger("invenlens.desktop").exception(
+                "Unexpected failure in the sequential model download queue."
+            )
+            self._download_events.put((
+                "queue_error", None, f"{type(exc).__name__}: {exc}"
+            ))
+        finally:
+            logger.info("Suggested-model download queue worker finished.")
+            self._download_events.put(("queue_finished", None))
+
+    def _download_model_worker(self, key: str) -> None:
+        """Download one suggested GGUF on the queue worker thread."""
+        def on_progress(downloaded: int, total: int) -> None:
+            self._download_events.put(("progress", key, downloaded, total))
+
+        def on_phase(phase: str) -> None:
+            self._download_events.put(("phase", key, phase))
+
+        def on_process(process: subprocess.Popen[str] | None) -> None:
+            with self._download_process_lock:
+                if process is None:
+                    self._download_processes.pop(key, None)
+                else:
+                    self._download_processes[key] = process
+                    # Cancellation can race with process creation. Terminate
+                    # immediately if the user cancelled before registration.
+                    if self._download_cancel_event.is_set() or self.exit_requested:
+                        try:
+                            process.terminate()
+                        except OSError:
+                            pass
+
+        try:
+            path = download_suggested_model(
+                key,
+                cancel_event=self._download_cancel_event,
+                progress_callback=on_progress,
+                process_callback=on_process,
+                phase_callback=on_phase,
+            )
+            try:
+                remember_model_location(key, path)
+            except (OSError, ValueError):
+                logging.getLogger("invenlens.desktop").exception(
+                    "Could not persist the downloaded model location: %s", path
+                )
+            self._download_events.put(("complete", key, str(path), path.stat().st_size))
+        except DownloadCancelledError as exc:
+            self._download_events.put(("cancelled", key, str(exc)))
+        except Exception as exc:
+            logging.getLogger("invenlens.desktop").exception(
+                "Suggested model download failed: %s", key
+            )
+            self._download_events.put(("error", key, f"{type(exc).__name__}: {exc}"))
 
     def download_model(self, key: str) -> None:
         """Download one of the recommended GGUF files."""
@@ -1298,19 +1568,26 @@ class InvenLensDesktopApp:
         def on_progress(downloaded: int, total: int) -> None:
             self._download_events.put(("progress", key, downloaded, total))
 
-        def on_response(response: object | None) -> None:
-            with self._download_response_lock:
-                if response is None:
-                    self._download_responses.pop(key, None)
+        def on_process(process: subprocess.Popen[str] | None) -> None:
+            with self._download_process_lock:
+                if process is None:
+                    self._download_processes.pop(key, None)
                 else:
-                    self._download_responses[key] = response
+                    self._download_processes[key] = process
+                    # Cancellation can race with process creation. Terminate
+                    # immediately if the user cancelled before registration.
+                    if self._download_cancel_event.is_set():
+                        try:
+                            process.terminate()
+                        except OSError:
+                            pass
 
         try:
             path = download_suggested_model(
                 key,
                 cancel_event=self._download_cancel_event,
                 progress_callback=on_progress,
-                response_callback=on_response,
+                process_callback=on_process,
             )
             try:
                 remember_model_location(key, path)
@@ -1381,7 +1658,31 @@ class InvenLensDesktopApp:
                 break
 
             event_type, key, *values = event
-            if event_type in {"models_initialized", "models_initialize_error"}:
+            if event_type == "queue_finished":
+                continue
+            if event_type == "queue_error":
+                detail = str(values[0]) if values else "Unexpected download queue failure."
+                self.total_download_label.configure(
+                    text=f"Download queue stopped: {detail[:1000]}"
+                )
+                # Do not leave unstarted cards permanently displaying Queued.
+                for pending_key in self._download_session_keys:
+                    pending_state = self._download_states.get(pending_key, {})
+                    if pending_state.get("status") in {
+                        "queued", "connecting", "downloading", "verifying", "installing"
+                    }:
+                        pending_state["status"] = "error"
+                        pending_control = self.download_controls.get(pending_key)
+                        if pending_control:
+                            pending_control["button"].configure(text="Retry download")
+                            pending_control["detail"].configure(
+                                text=f"Download queue stopped: {detail[:1000]}",
+                                foreground=COLORS["danger"],
+                            )
+                            pending_control["progress"].configure(value=0)
+                self._download_current_key = None
+                continue
+            if event_type == "models_initialized" or event_type == "models_initialize_error":
                 self._post_download_model_restore_active = False
                 if event_type == "models_initialized":
                     payload = values[0] if values and isinstance(values[0], dict) else {}
@@ -1419,32 +1720,87 @@ class InvenLensDesktopApp:
                 continue
             control = self.download_controls[key]
 
-            if event_type == "progress":
+            if event_type == "started":
+                position = int(values[0]) if values else 1
+                queue_size = int(values[1]) if len(values) > 1 else len(self._download_session_keys)
+                self._download_current_key = key
+                state["status"] = "connecting"
+                state["last_progress_at"] = time.monotonic()
+                state["last_progress_bytes"] = int(state.get("downloaded", 0))
+                control["button"].configure(text="Downloading…")
+                control["detail"].configure(
+                    text=f"Connecting · model {position} of {queue_size}",
+                    foreground=COLORS["muted"],
+                )
+                self.total_download_label.configure(
+                    text=f"Downloading model {position} of {queue_size} · one model at a time"
+                )
+            elif event_type == "phase":
+                phase = str(values[0]) if values else "downloading"
+                state["status"] = phase
+                if phase == "verifying":
+                    detail = "Download received. Verifying GGUF and SHA-256…"
+                elif phase == "installing":
+                    detail = "Verification passed. Installing model file…"
+                elif phase == "connecting":
+                    detail = "Connecting to Hugging Face with system curl…"
+                else:
+                    detail = "Downloading model data…"
+                control["detail"].configure(text=detail, foreground=COLORS["muted"])
+            elif event_type == "progress":
                 downloaded, total = int(values[0]), int(values[1])
+                previous_downloaded = int(state.get("downloaded", 0))
                 state["downloaded"] = downloaded
                 state["total"] = max(1, total)
                 state["status"] = "downloading"
+                if downloaded > previous_downloaded:
+                    state["last_progress_at"] = time.monotonic()
+                    state["last_progress_bytes"] = downloaded
                 fraction = min(1.0, downloaded / state["total"])
                 control["progress"].configure(value=fraction * 1000)
+                if downloaded > 0:
+                    control["detail"].configure(
+                        text=(f"Downloading: {downloaded / 1_000_000:.1f} MB "
+                              f"of approximately {state['total'] / 1_000_000:.1f} MB"),
+                        foreground=COLORS["muted"],
+                    )
             elif event_type == "complete":
                 path, size = str(values[0]), int(values[1])
                 state["downloaded"] = size
                 state["total"] = max(1, size)
                 state["status"] = "complete"
+                if getattr(self, "_download_current_key", None) == key:
+                    self._download_current_key = None
                 self._available_model_locations[key] = Path(path)
                 control["progress"].configure(value=1000)
                 control["button"].configure(text="Available")
+                control["detail"].configure(
+                    text="Downloaded and SHA-256 verified.", foreground=COLORS["success"]
+                )
                 control["button"].state(["disabled"])
             elif event_type == "cancelled":
                 state["status"] = "cancelled"
+                if getattr(self, "_download_current_key", None) == key:
+                    self._download_current_key = None
                 state["downloaded"] = 0
                 control["progress"].configure(value=0)
                 control["button"].configure(text="Download")
+                control["detail"].configure(
+                    text="Download cancelled. You can start again.",
+                    foreground=COLORS["warning"],
+                )
             elif event_type == "error":
                 state["status"] = "error"
+                if getattr(self, "_download_current_key", None) == key:
+                    self._download_current_key = None
                 state["downloaded"] = 0
                 control["progress"].configure(value=0)
                 control["button"].configure(text="Retry download")
+                detail = str(values[0]) if values else "Unknown download error."
+                control["detail"].configure(
+                    text=f"Download failed: {detail[:1200]}",
+                    foreground=COLORS["danger"],
+                )
 
         self._update_total_download_progress()
 
@@ -1457,7 +1813,9 @@ class InvenLensDesktopApp:
                 self.total_download_label.configure(text="Downloads cancelled.")
             elif any(state.get("status") == "error" for key, state in self._download_states.items()
                      if key in self._download_session_keys):
-                self.total_download_label.configure(text="Downloads finished with errors. Retry any failed item.")
+                self.total_download_label.configure(
+                    text="Downloads finished with errors. See the affected model cards for details; retry is available."
+                )
             else:
                 self.total_download_label.configure(text="All selected downloads completed.")
             self._refresh_model_availability(force=True)
@@ -1477,25 +1835,55 @@ class InvenLensDesktopApp:
             )
 
     def _update_total_download_progress(self) -> None:
-        """Show aggregate transfer progress and remaining-time estimate."""
+        """Show live queue progress without overwriting its final status when idle."""
+        # The event poll runs continuously even after downloads finish. Without
+        # this guard it would keep recalculating the old ETA and overwrite
+        # "completed", "cancelled" or post-download initialization messages.
+        if not self._download_active:
+            return
         keys = self._download_session_keys
         if not keys:
             return
-        downloaded = sum(int(self._download_states.get(key, {}).get("downloaded", 0)) for key in keys)
-        total = sum(int(self._download_states.get(key, {}).get("total", 0)) for key in keys)
+        downloaded = sum(
+            int(self._download_states.get(key, {}).get("downloaded", 0))
+            for key in keys
+        )
+        total = sum(
+            int(self._download_states.get(key, {}).get("total", 0))
+            for key in keys
+        )
         if total <= 0:
             return
         fraction = min(1.0, downloaded / total)
         self.total_download_progress.configure(value=fraction * 1000)
-        elapsed = max(0.1, time.monotonic() - self._download_started_at)
+
+        current = self._download_states.get(self._download_current_key or "", {})
+        status = str(current.get("status", ""))
+        prefix = (
+            f"{_format_gigabytes(downloaded)} / {_format_gigabytes(total)} "
+            f"({fraction * 100:.1f}%)"
+        )
+        if status in {"verifying", "installing"}:
+            phase_text = "Verifying SHA-256…" if status == "verifying" else "Installing verified model…"
+            self.total_download_label.configure(text=f"{prefix} · {phase_text}")
+            return
+        if status == "connecting":
+            self.total_download_label.configure(text=f"{prefix} · Connecting to download server…")
+            return
+
+        now = time.monotonic()
+        last_progress = float(current.get("last_progress_at", self._download_started_at))
+        stalled_for = max(0.0, now - last_progress)
+        if status == "downloading" and stalled_for >= 12.0:
+            self.total_download_label.configure(
+                text=f"{prefix} · No new data for {int(stalled_for)} s; waiting for connection timeout…"
+            )
+            return
+
+        elapsed = max(0.1, now - self._download_started_at)
         rate = downloaded / elapsed
         eta = (total - downloaded) / rate if rate > 0 else None
-        self.total_download_label.configure(
-            text=(
-                f"{_format_gigabytes(downloaded)} / {_format_gigabytes(total)} "
-                f"({fraction * 100:.1f}%) · ETA {_format_eta(eta)}"
-            )
-        )
+        self.total_download_label.configure(text=f"{prefix} · ETA {_format_eta(eta)}")
 
     def _start_post_download_model_initialization(self) -> None:
         """Ask the running backend to load/register models after downloads finish."""
@@ -1591,15 +1979,19 @@ class InvenLensDesktopApp:
         # download status below reports the cancellation state.
 
     def _cancel_model_downloads(self) -> None:
-        """Stop active transfers and close their network responses when exiting."""
+        """Cancel the queue and actively stop its sole curl child process."""
         self._download_cancel_event.set()
-        with self._download_response_lock:
-            responses = list(self._download_responses.values())
-        for response in responses:
+        with self._download_process_lock:
+            processes = list(self._download_processes.values())
+        for process in processes:
             try:
-                response.close()
-            except Exception:
+                if process.poll() is None:
+                    process.terminate()
+            except (OSError, ProcessLookupError):
                 pass
+        # The queue worker observes the event immediately, waits for curl to
+        # exit and escalates terminate -> kill if necessary. Do not join the
+        # worker on Tk's main thread; its finally block clears the process map.
 
     def start(self) -> None:
         """Start Uvicorn and show only the Tkinter control window."""
