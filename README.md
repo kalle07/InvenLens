@@ -13,7 +13,7 @@ https://github.com/kalle07/InvenLens/releases/download/alpha-102/InvenLens-Setup
 <br>
 A few tips to get you started: The memory storage is set up so that you can retrieve your document from a chat around two to three times, should you need the chat history – I’d recommend deleting the chat or creating a new one each time you make a new request. OC you can raise up models memory (context size) but need more Vram. It is not currently possible to summarise a document that cannot be pinned. Put simply, it’s as if you were asking: "Find the 10 most important chunks in my document that cover my question." (one chunk ~2000 character).<br>
 <br>
-Tested on i5-CPU: need 5m to process 100pages book and for one answer need ~1-2min (GPU is much-much faster)<br>
+Tested on i5-CPU: need 5min to process 100pages book and for one answer need ~1-2min (GPU is much-much faster)<br>
 
 The ‘Code’ also focuses on Windows – sorry, those days of it being exclusively for Linux are over ^^ Just joking, but if I don’t have it, I’m not going to promote it either.<br>
 This project is linked to SimpleRAG (private for now) – which, whilst being more compatible with other platforms and is based on a different GUI concept.<br><br>
